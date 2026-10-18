@@ -121,3 +121,63 @@ def cut_loop(x: np.ndarray, sr: int, start_s: float, seconds: float, preroll_ms:
         seg[:f] *= ramp[:, None]
         seg[-f:] *= ramp[::-1][:, None]
     return seg
+
+
+# --------------------------------------------------------------------------- key
+
+PITCH_CLASSES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+# Krumhansl-Kessler key profiles
+_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+
+
+def chroma(x: np.ndarray, sr: int, fmin: float = 60.0, fmax: float = 2000.0, win: int = 32768) -> np.ndarray:
+    """Energy per pitch class over the whole signal (log-compressed spectrum, fmin..fmax), normalised to sum 1."""
+    m = an.mono(x).astype(np.float64)
+    acc = np.zeros(12)
+    freqs = np.fft.rfftfreq(win, 1 / sr)
+    band = (freqs > fmin) & (freqs < fmax)
+    pcs = (np.round(69 + 12 * np.log2(freqs[band] / 440.0)).astype(int)) % 12
+    w = np.hanning(win)
+    for i in range(0, len(m) - win, win // 2):
+        spec = np.log1p(np.abs(np.fft.rfft(m[i:i + win] * w))[band])
+        for k in range(12):
+            acc[k] += spec[pcs == k].sum()
+    return acc / (acc.sum() + 1e-12)
+
+
+def estimate_key(x: np.ndarray, sr: int) -> dict[str, Any]:
+    """The key whose Krumhansl profile correlates best with the chroma: tonic pitch class, mode, and the runner-up."""
+    c = chroma(x, sr)
+    scores = []
+    for k in range(12):
+        for mode, prof in (("major", _MAJOR), ("minor", _MINOR)):
+            r = float(np.corrcoef(c, np.roll(prof, k))[0, 1])
+            scores.append((r, k, mode))
+    scores.sort(reverse=True)
+    best, second = scores[0], scores[1]
+    return {"tonic": PITCH_CLASSES[best[1]], "pc": best[1], "mode": best[2], "correlation": round(best[0], 3),
+            "margin": round(best[0] - second[0], 3), "runner_up": f"{PITCH_CLASSES[second[1]]} {second[2]}",
+            "chroma": {PITCH_CLASSES[k]: round(float(c[k]), 3) for k in np.argsort(c)[::-1][:5]}}
+
+
+def semitone_shift_to(piece: dict[str, Any], target_pc: int, target_mode: str, low: int = -7, high: int = 4) -> int:
+    """Whole semitones that move `piece` (an estimate_key result) into the target key: tonics are aligned, a major piece
+    against a minor target (or the reverse) is aligned through its relative key; the smallest move in [low, high] wins,
+    downward preferred on a tie (slower and darker)."""
+    pc = piece["pc"]
+    if piece["mode"] != target_mode:
+        pc = (pc - 3) % 12 if piece["mode"] == "major" else (pc + 3) % 12   # relative minor of a major piece, relative major of a minor one
+    raw = (target_pc - pc) % 12
+    options = [o for o in (raw, raw - 12, raw + 12) if low <= o <= high]
+    if not options:
+        options = [raw - 12 if raw > 6 else raw]
+    return min(options, key=lambda o: (abs(o), o))
+
+
+def bass_pitch_class(x: np.ndarray, sr: int, fmin: float = 38.0, fmax: float = 250.0) -> dict[str, Any]:
+    """The pitch class the bass register sits on most (chroma restricted to fmin..fmax): what a sub should double."""
+    c = chroma(x, sr, fmin=fmin, fmax=fmax, win=65536)
+    order = np.argsort(c)[::-1]
+    return {"pc": int(order[0]), "name": PITCH_CLASSES[order[0]], "weight": round(float(c[order[0]]), 3),
+            "runner_up": PITCH_CLASSES[order[1]], "runner_up_weight": round(float(c[order[1]]), 3)}
