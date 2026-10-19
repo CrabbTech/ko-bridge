@@ -4,7 +4,7 @@
     uv run python scripts/lyria_stem.py                                   # the default soul prompt, 90 BPM, 2 bars
     uv run python scripts/lyria_stem.py --prompt "..." --bpm 68 --bars 4 [--keep-whole]
 
-GEMINI_API_KEY comes from ~/Music/ko-bridge/secrets.env (or op-bridge's) through config.load_secrets; the key is never
+GEMINI_API_KEY comes from ~/Music/ko-bridge/secrets.env through config.load_secrets; the key is never
 printed. The whole generation is kept as <stem>-full.wav under ~/Music/ko-bridge/library/wav and the printed wav_path
 holds the first `bars` bars from the first onset, ready for chop_sample or scripts/lyria_chop_render.py. When Lyria is
 unavailable or fails the error is printed and nothing is synthesized in its place.

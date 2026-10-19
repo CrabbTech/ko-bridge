@@ -5,7 +5,7 @@ prompt, and critique a recorded take. Results land as JSON under ~/Music/ko-brid
     uv run python scripts/gemini_check.py                       # the plan for the chop & screw prompt (90 BPM, 2 bars)
     uv run python scripts/gemini_check.py --take <take_id>      # also the critique of a rendered take (the WAV leaves the machine)
 
-GEMINI_API_KEY comes from ~/Music/ko-bridge/secrets.env (or op-bridge's); it is never printed. A failed request is an
+GEMINI_API_KEY comes from ~/Music/ko-bridge/secrets.env; it is never printed. A failed request is an
 error here, never a silent heuristic plan: `model` in the output names the model that answered.
 """
 from __future__ import annotations

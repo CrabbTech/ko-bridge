@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Ask the sound library by meaning: embed text queries with gemini-embedding-2 (paid, a fraction of a cent each, cached
-by the words) and rank the indexed sounds, and optionally the Lyria pieces and takes, by cosine similarity with the
-library's filters; or ask by example (a slot, a take id, a piece id or a WAV) from the stored vectors, which costs nothing.
+by the words) and rank the indexed sounds by cosine similarity with the library's filters; or ask by example (a slot, or
+a take id or WAV that is then embedded once) from the stored vectors.
 
     uv run python scripts/sound_queries.py --query "a cracking drum and bass snare" --labels snare --limit 10
     uv run python scripts/sound_queries.py --set-file ~/Music/ko-bridge/songs/<song>-queries.json    # several queries, each with filters
-    uv run python scripts/sound_queries.py --like 604 --kinds sound piece                            # by example, no request
+    uv run python scripts/sound_queries.py --like 604                                                # by example: a library sound, no request
 
 A set file is JSON: {"name": "...", "queries": [{"name": "kick", "text": "...", "labels": ["kick"], "max_seconds": 0.6,
-"bank": "kick", "exclude": ["placeholder-name"], "limit": 10}, ...]} (filters as search_sounds takes them, plus "kinds").
+"bank": "kick", "exclude": ["placeholder-name"], "limit": 10}, ...]} (filters as search_sounds takes them).
 Results print as a table and land in ~/Music/ko-bridge/notes/sound-queries-<name>-<stamp>.json for a session to read.
 The vector index must exist (scripts/embed_sounds.py); GEMINI_API_KEY comes from the secrets file and is never printed.
 """
@@ -30,7 +30,6 @@ FILTERS = ("labels", "exclude", "min_seconds", "max_seconds", "pitched", "bank",
 
 def run_query(q: dict, lib: L.Library, store: EMB.Store, emb: EMB.Embedder) -> dict:
     filters = {k: q.get(k) for k in FILTERS}
-    kinds = tuple(q.get("kinds") or ("sound",))
     limit = int(q.get("limit") or 12)
     exclude_ids: set[str] = set()
     if q.get("text"):
@@ -44,29 +43,21 @@ def run_query(q: dict, lib: L.Library, store: EMB.Store, emb: EMB.Embedder) -> d
             exclude_ids.add(ref["id"])
 
     def keep(rid: str, rec: dict) -> bool:
-        if rec.get("kind") == "sound":
-            return rid in lib.records and L.Library.matches(lib.records[rid], **filters)
-        secs = rec.get("seconds") or 0.0
-        return (filters["min_seconds"] is None or secs >= filters["min_seconds"]) and (filters["max_seconds"] is None or secs <= filters["max_seconds"])
+        return rid in lib.records and L.Library.matches(lib.records[rid], **filters)
 
     rows = []
-    for rid, sim in store.search(vec, limit=limit, kinds=kinds, keep=keep, exclude=exclude_ids or None):
-        rec = lib.records.get(rid)
-        row = L.Library.row(rec) if rec is not None else {"id": rid, **{k: store.items.get(rid, {}).get(k) for k in ("kind", "name", "path", "seconds", "take_kind")}}
+    for rid, sim in store.search(vec, limit=limit, kinds=("sound",), keep=keep, exclude=exclude_ids or None):
+        row = L.Library.row(lib.records[rid])
         row["similarity"] = round(sim, 4)
         rows.append(row)
-    return {"name": q.get("name") or (q.get("text") or str(q.get("like")))[:40], "query": how, "filters": {k: v for k, v in filters.items() if v is not None},
-            "kinds": list(kinds), "sounds": rows}
+    return {"name": q.get("name") or (q.get("text") or str(q.get("like")))[:40], "query": how, "filters": {k: v for k, v in filters.items() if v is not None}, "sounds": rows}
 
 
 def print_result(res: dict) -> None:
     print(f"\n== {res['name']}: {res['query'].get('text') or ('like ' + str(res['query'].get('label')))} {res['filters'] or ''}")
     for row in res["sounds"]:
-        if row.get("category"):
-            print(f"   {str(row.get('slot')):>4} {str(row.get('name'))[:22]:22} {str(row.get('category')):10} {row['similarity']:.3f} {row.get('seconds')} s "
-                  f"{str(row.get('pitch') or '')[:12]:12} {str(row.get('character'))[:60]}")
-        else:
-            print(f"   {str(row.get('kind')):5} {str(row.get('name'))[:48]:48} {row['similarity']:.3f} {row.get('seconds')} s")
+        print(f"   {str(row.get('slot')):>4} {str(row.get('name'))[:22]:22} {str(row.get('category')):10} {row['similarity']:.3f} {row.get('seconds')} s "
+              f"{str(row.get('pitch') or '')[:12]:12} {str(row.get('character'))[:60]}")
 
 
 def main() -> int:
@@ -80,7 +71,6 @@ def main() -> int:
     ap.add_argument("--min-seconds", type=float, default=None)
     ap.add_argument("--max-seconds", type=float, default=None)
     ap.add_argument("--pitched", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
-    ap.add_argument("--kinds", nargs="*", default=None, choices=list(EMB.KINDS))
     ap.add_argument("--limit", type=int, default=12)
     ap.add_argument("--name", default=None, help="name for the notes file (default: the set's name or the stamp)")
     a = ap.parse_args()
@@ -91,7 +81,7 @@ def main() -> int:
         queries += s.get("queries", [])
         set_name = set_name or s.get("name")
     common = {"labels": a.labels, "exclude": a.exclude, "bank": a.bank, "min_seconds": a.min_seconds, "max_seconds": a.max_seconds,
-              "pitched": a.pitched, "kinds": a.kinds, "limit": a.limit}
+              "pitched": a.pitched, "limit": a.limit}
     queries += [{"text": t, **common} for t in a.query] + [{"like": l, **common} for l in a.like]
     if not queries:
         ap.error("give --query, --like or --set-file")

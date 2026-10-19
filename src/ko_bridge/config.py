@@ -2,7 +2,7 @@
 
 KO_BRIDGE_HOME (default ~/Music/ko-bridge) holds backups/, backups/checkpoints/, takes/, library.json and config.json.
 Secrets live in secrets.env there (KEY=VALUE lines) and never in the repo: load_secrets reads them into the environment
-at server start, falling back to op-bridge's ~/Music/op-bridge/secrets.env, and never logs a value.
+at server start and never logs a value. ko-bridge reads nothing from any other project's folder.
 """
 from __future__ import annotations
 
@@ -45,9 +45,8 @@ def read_json(path: str, default=None):
         return default
 
 
-SECRETS_FILES = (os.path.join(HOME, "secrets.env"), os.path.expanduser("~/Music/op-bridge/secrets.env"))
-# A variable name: an identifier of at most 64 characters. Tyler's op-bridge file carries one malformed line whose "name" is
-# a 106-character key blob, which this skips.
+SECRETS_FILES = (os.path.join(HOME, "secrets.env"),)
+# A variable name: an identifier of at most 64 characters; a malformed line whose "name" is a long key blob is skipped.
 _SECRET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SECRETS_REPORT: dict | None = None
 

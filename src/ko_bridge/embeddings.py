@@ -6,9 +6,12 @@ measured against a genre description or a reference track. The measured features
 for length, attack, pitch and brightness; this layer answers "what does it sound like", which the features cannot.
 
 Vectors live in ~/Music/ko-bridge/library/embeddings.npz, built by scripts/embed_sounds.py, which Tyler runs himself:
-every second of audio sent costs money (USD_PER_AUDIO_SECOND). The server embeds queries on the fly inside its own
-process (a text query is one request; an audio query uses the stored vector when the audio is indexed) and caches them
-in embedding-cache.npz. Nothing here calls the API without a key, and a failed request is reported, never papered over.
+every second of audio sent costs money (USD_PER_AUDIO_SECOND). The corpus is the sample library's records and nothing
+else: device slots, imports and the sounds extract_sounds cut out of longer recordings. Takes and other recordings are
+never indexed, so a past song cannot steer a later choice; the library and its vectors are the only state that carries
+between sessions. The server embeds queries on the fly inside its own process (a text query is one request; an audio
+query uses the stored vector when the audio is a library sound, otherwise it is embedded now) and caches them in
+embedding-cache.npz. Nothing here calls the API without a key, and a failed request is reported, never papered over.
 
 Preparation is the same for every item and every query: mono, SEND_SAMPLERATE, peak at -1 dBFS, 16-bit WAV, at least
 MIN_SECONDS (one-shots are padded with silence) and at most MAX_WINDOW_SECONDS per request (longer audio is cut into
@@ -51,8 +54,7 @@ MAX_REQUEST_BYTES = 6_000_000        # raw audio per request; base64 adds a thir
 STORE_NAME = "embeddings.npz"
 CACHE_NAME = "embedding-cache.npz"
 SCRIPT = "uv run python scripts/embed_sounds.py"
-KINDS = ("sound", "piece", "take")
-TAKE_KINDS_DEFAULT = ("song", "record")   # the renders and free recordings; per-position and test takes need --take-kinds all
+KINDS = ("sound",)
 
 
 class EmbeddingError(RuntimeError):
@@ -292,13 +294,11 @@ class Store:
 
 # ----------------------------------------------------------------------------- the corpus and its freshness
 
-def corpus(library: L.Library | None = None, take_kinds: tuple[str, ...] | list[str] | None = TAKE_KINDS_DEFAULT, with_seconds: bool = True) -> list[dict[str, Any]]:
-    """Every item that should have a vector: library sounds whose audio is on this Mac (the backup PCM, cached device
-    reads, imports), the WAVs under library/wav and library/loops that are not library records (Lyria pieces, loops,
-    chops), and the takes of the given kinds ("all" for every take)."""
+def corpus(library: L.Library | None = None, with_seconds: bool = True) -> list[dict[str, Any]]:
+    """Every item that should have a vector: the library's records whose audio is on this Mac (the backup PCM, cached
+    device reads, imports, extracted sounds). Nothing outside the library is indexed."""
     lib = library or L.Library()
     items: list[dict[str, Any]] = []
-    seen: set[str] = set()
     for rid, rec in lib.records.items():
         src = rec.get("source") or {}
         path = src.get("path")
@@ -307,24 +307,6 @@ def corpus(library: L.Library | None = None, take_kinds: tuple[str, ...] | list[
         f = rec.get("features") or {}
         items.append({"id": rid, "kind": "sound", "path": path, "name": rec.get("name"), "slot": rec.get("slot"),
                       "samplerate": rec.get("samplerate"), "channels": rec.get("channels"), "seconds": f.get("seconds")})
-        seen.add(os.path.realpath(path))
-    for folder in ("wav", "loops"):
-        for path in sorted(glob.glob(os.path.join(C.HOME, "library", folder, "*.wav")) + glob.glob(os.path.join(C.HOME, "library", folder, "*.WAV"))):
-            if os.path.realpath(path) in seen:
-                continue
-            stem = os.path.splitext(os.path.basename(path))[0]
-            items.append({"id": f"piece:{stem}", "kind": "piece", "path": path, "name": stem, "seconds": audio_seconds(path) if with_seconds else None})
-    wanted = None if (not take_kinds or "all" in take_kinds) else set(take_kinds)
-    for jpath in sorted(glob.glob(os.path.join(C.HOME, "takes", "*.json"))):
-        info = C.read_json(jpath, {}) or {}
-        kind = info.get("kind") or "unknown"
-        if wanted is not None and kind not in wanted:
-            continue
-        wav = info.get("wav") or jpath[:-5] + ".wav"
-        if not os.path.isfile(wav):
-            continue
-        tid = info.get("take_id") or os.path.basename(jpath)[:-5]
-        items.append({"id": f"take:{tid}", "kind": "take", "path": wav, "name": tid, "take_kind": kind, "seconds": info.get("seconds"), "bpm": info.get("bpm")})
     return items
 
 
@@ -631,8 +613,9 @@ def _safe_take_id(take_id: str) -> bool:
 
 
 def resolve_reference(ref: str, library: L.Library | None = None, store: Store | None = None) -> dict[str, Any]:
-    """What a reference names: a library sound (slot number or id), a take id, an embedded piece ("piece:<name>"), an
-    audio file path, or, failing all of those, words. Audio references carry `path` (and rate/channels for raw PCM)."""
+    """What a reference names: a library sound (slot number or id), a take id, an audio file path, or, failing all of
+    those, words. Audio references carry `path` (and rate/channels for raw PCM); only library sounds have stored
+    vectors, anything else is embedded when asked for."""
     lib = library or L.Library()
     text = str(ref).strip()
     rec = lib.get(text)
@@ -643,21 +626,14 @@ def resolve_reference(ref: str, library: L.Library | None = None, store: Store |
         info = C.read_json(os.path.join(C.HOME, "takes", text + ".json"))
         if info and os.path.isfile(info.get("wav") or ""):
             return {"kind": "take", "id": f"take:{text}", "label": text, "path": info["wav"], "info": info}
-    if store is not None and text in store.items and os.path.isfile(store.items[text].get("path") or ""):
-        it = store.items[text]
-        return {"kind": it.get("kind", "piece"), "id": text, "label": text, "path": it["path"]}
     path = os.path.expanduser(text)
     if os.path.isfile(path) and os.path.splitext(path)[1].lower() in (".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".pcm"):
-        stem = os.path.splitext(os.path.basename(path))[0]
-        lib_dir = os.path.realpath(os.path.join(C.HOME, "library"))
-        real = os.path.realpath(path)
-        rid = f"piece:{stem}" if real.startswith(lib_dir + os.sep) else f"file:{real}"
-        return {"kind": "piece" if rid.startswith("piece:") else "file", "id": rid, "label": os.path.basename(path), "path": path}
+        return {"kind": "file", "id": f"file:{os.path.realpath(path)}", "label": os.path.basename(path), "path": path}
     return {"kind": "text", "id": None, "label": text[:80], "text": text}
 
 
 def reference_vector(ref: dict[str, Any], embedder: Embedder, store: Store | None = None, start_s: float | None = None, seconds: float | None = None) -> tuple[np.ndarray, dict[str, Any]]:
-    """The vector of a resolved reference: a stored one when the whole item is indexed (free), otherwise embedded now
+    """The vector of a resolved reference: a stored one when it is a library sound (free), otherwise embedded now
     (a window of it when start_s/seconds are given; the first MAX_WINDOW_SECONDS of a longer file otherwise, said so)."""
     if ref["kind"] == "text":
         return embedder.embed_text(ref["text"]), {"source": "text", "embedded_now": True}

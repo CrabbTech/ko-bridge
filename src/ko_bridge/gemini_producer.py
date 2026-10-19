@@ -10,8 +10,8 @@
 - `critique_take_with_gemini`: the recorded take WAV plus a 4-band DSP report sent to `gemini-3.1-pro-preview` for a
   structured critique; without a key a DSP-only reading comes back, labelled (`model` = "dsp-spectral-critic").
 
-GEMINI_API_KEY comes from the environment: `config.load_secrets` fills it from ~/Music/ko-bridge/secrets.env (or the
-op-bridge one) at server start, and `_api_key` calls it again so scripts and tests find the key too. A failed cloud
+GEMINI_API_KEY comes from the environment: `config.load_secrets` fills it from ~/Music/ko-bridge/secrets.env at server
+start, and `_api_key` calls it again so scripts and tests find the key too. A failed cloud
 request is never swallowed: it surfaces as an exception that the MCP tool reports.
 """
 from __future__ import annotations
@@ -144,7 +144,7 @@ class LyriaError(RuntimeError):
 def _api_key(api_key: str | None = None) -> str | None:
     if api_key:
         return api_key
-    C.load_secrets()   # GEMINI_API_KEY from ~/Music/ko-bridge/secrets.env or op-bridge's, never overriding the environment
+    C.load_secrets()   # GEMINI_API_KEY from ~/Music/ko-bridge/secrets.env, never overriding the environment
     return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 
 

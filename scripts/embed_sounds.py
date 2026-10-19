@@ -4,16 +4,14 @@
 
     uv run python scripts/embed_sounds.py --dry-run           # what would be sent and what it costs; no request is made
     uv run python scripts/embed_sounds.py                     # embed what is new or changed; asks before spending unless --yes
-    uv run python scripts/embed_sounds.py --only sounds       # one kind at a time: sounds, pieces, takes
-    uv run python scripts/embed_sounds.py --take-kinds all    # every take, not only the song renders and free recordings
     uv run python scripts/embed_sounds.py --limit 20          # a first trial on twenty files
     uv run python scripts/embed_sounds.py --status            # the store and its freshness; no request
 
-Sounds come from the library index (the newest backup's PCM, cached device reads, imports), pieces from
-~/Music/ko-bridge/library/wav and library/loops, takes from ~/Music/ko-bridge/takes (song renders and free recordings by
-default). Incremental: a content hash per file skips what is unchanged, identical content under two paths is sent once,
-audio over 180 s is cut into equal windows, and the store is saved after every file. GEMINI_API_KEY comes from the
-secrets file through config.load_secrets and is never printed; request errors are scrubbed of it.
+The corpus is the sample library's records (the newest backup's PCM, cached device reads, imports and extracted sounds)
+and nothing else: takes and other recordings are never indexed. Incremental: a content hash per file skips what is
+unchanged, identical content under two paths is sent once, audio over 180 s is cut into equal windows, and the store is
+saved after every file; records that left the library leave the store. GEMINI_API_KEY comes from the secrets file through
+config.load_secrets and is never printed; request errors are scrubbed of it.
 """
 from __future__ import annotations
 
@@ -25,34 +23,24 @@ from ko_bridge import embeddings as EMB
 from ko_bridge import gemini_producer as GP
 from ko_bridge import library as L
 
-KIND_FLAGS = {"sounds": "sound", "pieces": "piece", "takes": "take"}
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description="Embed the ko-bridge sound corpus with gemini-embedding-2 (paid, incremental)")
     ap.add_argument("--dry-run", action="store_true", help="list what would be sent and the cost; make no request")
     ap.add_argument("--status", action="store_true", help="the store's summary and freshness; make no request")
     ap.add_argument("--yes", action="store_true", help="do not ask before spending")
-    ap.add_argument("--only", nargs="*", choices=sorted(KIND_FLAGS), default=None, help="restrict to these kinds (default: all)")
-    ap.add_argument("--take-kinds", default=",".join(EMB.TAKE_KINDS_DEFAULT), help='take kinds to include, comma-separated, or "all" (default: %(default)s)')
     ap.add_argument("--limit", type=int, default=None, help="embed at most this many files this run (a trial)")
     a = ap.parse_args()
 
     lib = L.Library()
     if not lib.records:
-        print(f"the library index at {lib.path} is empty: run rebuild_library (or ko-bridge backup) first; only pieces and takes would be embedded", file=sys.stderr)
-    take_kinds = ("all",) if a.take_kinds.strip().lower() == "all" else tuple(k.strip() for k in a.take_kinds.split(",") if k.strip())
+        print(f"the library index at {lib.path} is empty: run rebuild_library (or ko-bridge backup) first", file=sys.stderr)
     store = EMB.Store.load()
     if a.status:
         print(json.dumps(EMB.index_status(store, lib), indent=1))
         return 0
 
-    items = EMB.corpus(lib, take_kinds=take_kinds)
-    if a.only:
-        wanted = {KIND_FLAGS[k] for k in a.only}
-        items = [it for it in items if it["kind"] in wanted]
-    counts = ", ".join(f"{sum(1 for i in items if i['kind'] == k)} {k}s" for k in EMB.KINDS)
-    print(f"corpus: {len(items)} items ({counts}); hashing files ...", file=sys.stderr)
+    items = EMB.corpus(lib)
+    print(f"corpus: {len(items)} library sounds; hashing files ...", file=sys.stderr)
     p = EMB.plan(items, store)
     report = {"store": store.path, "store_exists": store.exists, "model": EMB.MODEL, "dimension": EMB.DIMENSION, "prep_version": EMB.PREP_VERSION,
               "corpus_items": len(items), "to_embed": len(p["todo"]), "by_kind": p["by_kind"], "distinct_files_to_send": p["to_send"],

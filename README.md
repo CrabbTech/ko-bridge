@@ -4,10 +4,10 @@ An MCP server that lets an AI model drive a Teenage Engineering **EP-133 K.O. II
 project slots over the SysEx FILE protocol, pads and transport over USB MIDI, and the OS 2.5 USB audio stream for
 listening back and grading timing.
 
-ko-bridge is a **sibling of [op-bridge](../op-bridge), not a replacement** for it. op-bridge targets the OP-1 Field and
-continues unchanged; this project copies the generic pieces it needs (recorder with sample-accurate marks, jobs, onset
-analysis, server conventions) and leaves the Field code alone. The two servers bind only their own MIDI ports and audio
-device so they can run side by side.
+ko-bridge is a **standalone project**: its own repository, its own files under `~/Music/ko-bridge`, its own secrets, no
+imports from and no reads of any other project. It began as a copy of the generic pieces of op-bridge (the OP-1 Field
+server: recorder with sample-accurate marks, jobs, onset analysis, server conventions) and has moved on independently.
+Each server binds only its own MIDI ports and audio device, so both can run side by side.
 
 ## What it does
 
@@ -15,7 +15,7 @@ device so they can run side by side.
 |---|---|
 | Orientation | `get_status`, `get_guide` (quickstart, device, project, human), `human_steps`, `set_config` |
 | Sample library (slots 1-999, 128 MB) | `list_sounds`, `describe_sound`, `audition_sound`, `upload_sound` (any WAV, converted and byte-verified), `upload_sounds` (a crate, as a job), `delete_sound` (acknowledgement string, factory banks protected) |
-| Finding sounds (the companion library index) | `library_status`, `search_sounds` (words, labels, measured features; `semantic=True` ranks by meaning with Gemini Embedding 2), `find_similar_sounds` (by example: a slot, a take, a WAV, a window of one, or words), `list_labels`, `describe_library_sound`, `tag_sound`, `import_sounds`, `load_sound`, `sync_library`, `rebuild_library` |
+| Finding and growing the library | `library_status`, `search_sounds` (words, labels, measured features; `semantic=True` ranks by meaning with Gemini Embedding 2), `find_similar_sounds` (by example: a slot, a take, a WAV, a window of one, or words), `extract_sounds` (cut a Lyria piece or a recording into hits, notes or phrases and index each), `list_labels`, `describe_library_sound`, `tag_sound`, `import_sounds`, `load_sound`, `sync_library`, `rebuild_library` |
 | Projects (slots 1-9) | `describe_project`, `write_project` (pads, patterns, fader lanes, scene, BPM, FX from a typed spec, compiled over the slot's current archive), `assign_pads`, `write_pattern`, `select_project`, `list_checkpoints`, `restore_checkpoint`, `backup_device` |
 | Playing and listening | `play_pattern` (MIDI START + clock, records and grades onsets against the grid), `play_notes` (live pads with measured latency), `record_audio`, `list_takes`, `get_take`, `measure_take` |
 | Chopping, groove and producer tools | `chop_sample` (slice a loop across 12 pads of one group from a single shared slot via trim start + length, choke, the turnaround reversed; verified on the device), `generate_lyria_chop_group` (an instrumental loop from Lyria 3.5, a paid call), `compile_beat_with_gemini`, `critique_take` (Gemini 3.1 Pro when `GEMINI_API_KEY` is configured, otherwise a result labelled as heuristic / DSP-only), `vibe_distance` (how far a take, per song position, sits from genre descriptions or reference audio in Gemini Embedding 2's space, beside the spectral report). Nothing is synthesized in place of a sample: without Lyria the tool reports the error |
@@ -38,20 +38,25 @@ uv sync --extra gemini            # google-genai for the Lyria 3.5 / Gemini 3.1 
 
 Files live under `~/Music/ko-bridge` (`KO_BRIDGE_HOME`): `backups/`, `backups/checkpoints/`, `takes/`, `library.json`,
 `config.json`, `library/` (the index, imported WAVs, the vector store). Secrets go in `secrets.env` there (KEY=VALUE
-lines, read into the environment at server start without overriding what is already set;
-`~/Music/op-bridge/secrets.env` is read when ko-bridge has none), never in the repo.
+lines, read into the environment at server start without overriding what is already set), never in the repo and never
+from another project's folder.
+
+What carries over between sessions is the sample library and its vector index, and nothing else: takes are recordings to
+listen to and measure, not material the tools choose from; notes, song scripts and prompts live outside the repository
+and the server never reads them.
 
 ## Semantic layer (Gemini Embedding 2)
 
 The library's measured features (length, attack, pitch, brightness, energy shares) answer what a number can; the
-semantic layer answers what a sound is like. `scripts/embed_sounds.py` embeds every library sound (from the newest
-backup's PCM or the cached device reads), every WAV under `library/wav` and `library/loops` (the Lyria pieces, loops
-and chops) and the song renders under `takes/` with `gemini-embedding-2` (text and audio in one 768-dimensional
-space) into `library/embeddings.npz`, incrementally: a content hash per file skips what is unchanged, identical
-content under two paths is sent once, audio over 180 s is cut into equal windows, and the store is saved after every
-file. Audio is billed at $0.00016 per second (about 25 tokens a second at $6.50 per million); the whole corpus today
-is about 3,300 s, under a dollar, and a later run only pays for what is new. Every file is sent as mono 24 kHz 16-bit
-WAV at -1 dBFS peak, one-shots padded to a second, so queries and the corpus are prepared alike.
+semantic layer answers what a sound is like. `scripts/embed_sounds.py` embeds every library record (device slots from
+the newest backup's PCM or the cached device reads, imports, and the sounds `extract_sounds` cuts out of longer
+recordings) with `gemini-embedding-2` (text and audio in one 768-dimensional space) into `library/embeddings.npz`,
+incrementally: a content hash per file skips what is unchanged, identical content under two paths is sent once, audio
+over 180 s is cut into equal windows, the store is saved after every file, and records that left the library leave the
+store. Nothing outside the library is indexed: takes and other recordings are never part of it. Audio is billed at
+$0.00016 per second (about 25 tokens a second at $6.50 per million); the library today is about 1,000 s, a few tens of
+cents, and a later run only pays for what is new. Every file is sent as mono 24 kHz 16-bit WAV at -1 dBFS peak,
+one-shots padded to a second, so queries and the corpus are prepared alike.
 
 ```bash
 uv sync --extra gemini
@@ -64,7 +69,10 @@ Only a human runs the script (a Claude session cannot make paid calls). The serv
 semantic=True)` embeds the words of a query by one request inside the server process (a fraction of a cent, cached by
 the words in `library/embedding-cache.npz`) and ranks the sounds by cosine similarity with the usual filters still
 applied; `find_similar_sounds(like=...)` takes a slot, a library id, a take id, a WAV path (with `start_s`/`seconds`
-for a window) or words, using the stored vector when the example is indexed; `vibe_distance(take_id, references)`
+for a window) or words, using the stored vector when the example is a library sound, and returns library sounds only;
+`extract_sounds(wav_path, mode)` cuts a Lyria piece or any recording into hits, notes or phrases and adds them to the
+library as records, which is how generated material enters a song (as sounds the sequencer places on its grid, not as
+loops played back); `vibe_distance(take_id, references)`
 reports 1 - cosine of a take, per song position, to genre descriptions or reference audio, next to the 4-band spectral
 report. Every result carries `index`: when the store is missing or stale (sounds, pieces or takes added since the script
 ran) the tools say so and fall back to word matches, and the model is told to ask for the script. In

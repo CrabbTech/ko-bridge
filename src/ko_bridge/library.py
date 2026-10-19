@@ -11,11 +11,12 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -28,6 +29,7 @@ DESCRIPTORS = ("short", "medium", "long", "sustained", "decaying", "bright", "da
                "stereo", "low", "high")
 BANKS = (("kick", 1, 99), ("snare", 100, 199), ("hat", 200, 299), ("perc", 300, 399), ("bass", 400, 499), ("melodic", 500, 599), ("user", 600, 999))
 BANK_CATEGORY = {"kick": "kick", "snare": "snare", "hat": "hat_closed", "perc": "perc", "bass": "bass", "melodic": "keys"}
+ExtractMode = Literal["hits", "notes", "phrases"]
 
 # name fragments -> categories (TE's factory names are descriptive; checked longest fragment first)
 NAME_RULES = [
@@ -117,9 +119,9 @@ def parse_note_from_name(name: str | None) -> dict[str, Any] | None:
 
 def _f0(seg: np.ndarray, sr: int, fmin: float = 30.0, fmax: float = 2500.0) -> tuple[float | None, float]:
     seg = seg.astype(np.float64)
-    seg = seg - seg.mean()
     if len(seg) < sr * 0.03 or not np.any(seg):
         return None, 0.0
+    seg = seg - seg.mean()
     n = len(seg)
     f = np.fft.rfft(seg * np.hanning(n), 2 * n)
     ac = np.fft.irfft(f * np.conj(f))[:n]
@@ -495,6 +497,130 @@ class Library:
                            {"kind": "import", "path": dest, "original": path, "origin": origin, "license": license_note}, None, tags)
         self.save()
         return rec
+
+    def import_audio(self, x: np.ndarray, sr: int, name: str, source: dict[str, Any], tags: list[str] | None = None, save: bool = True) -> dict[str, Any]:
+        """Index audio held in memory (frames x channels, float32): written as a 16-bit WAV under library/wav, named by
+        its content hash, so the same cut twice is one record."""
+        import soundfile as sf
+
+        x = np.clip(np.asarray(x, dtype=np.float32).reshape(len(x), -1), -1.0, 1.0)
+        pcm = (x * 32767).astype("<i2").tobytes()
+        rid = "wav-" + hashlib.sha1(pcm + f"|{sr}|{x.shape[1]}".encode()).hexdigest()[:10]
+        dest = os.path.join(C.folder("library", "wav"), f"{rid}-{re.sub(r'[^A-Za-z0-9_.-]', '_', name)[:40]}.wav")
+        if not os.path.exists(dest):
+            sf.write(dest, x, int(sr), subtype="PCM_16")
+        rec = self.add_pcm(rid, pcm, int(sr), int(x.shape[1]), name[:20], None, {"kind": "import", "path": dest, **source}, None, tags)
+        if save:
+            self.save()
+        return rec
+
+    def forget(self, key: str | int, delete_file: bool = False) -> dict[str, Any]:
+        """Drop a library record that is not on the device (an import or an extracted sound); with delete_file the WAV
+        under library/wav goes too. Records of device slots are left to delete_sound."""
+        rec = self.get(key)
+        if rec is None:
+            raise KeyError(f"no library record {key!r}")
+        if rec.get("slot") is not None:
+            raise ValueError(f"{rec['id']} is device slot {rec['slot']}: delete_sound removes it from the device and the library together")
+        path = (rec.get("source") or {}).get("path")
+        removed = False
+        if delete_file and path and os.path.isfile(path) and os.path.realpath(path).startswith(os.path.realpath(C.folder("library")) + os.sep):
+            os.remove(path)
+            removed = True
+        self.records.pop(rec["id"], None)
+        self.save()
+        return {"forgotten": rec["id"], "name": rec.get("name"), "file_deleted": removed, "records": len(self.records)}
+
+    def extract_sounds(self, path: str, mode: ExtractMode = "hits", max_sounds: int = 12, prefix: str | None = None, tags: list[str] | None = None,
+                       origin: str | None = None, max_seconds: float | None = None, normalize_dbfs: float = -1.0,
+                       centroid_min_hz: float | None = None, centroid_max_hz: float | None = None) -> dict[str, Any]:
+        """Cut a longer recording into single sounds and index each one: "hits" are transient one-shots (from an onset to
+        the next one or to where the sound has fallen 36 dB, at most max_seconds, default 2 s), "notes" are held pitched
+        segments (level above -40 dBFS for at least 0.3 s, at most 4 s), "phrases" silence-delimited passages (at most
+        8 s). Candidates are ranked by level and kept distinct in length and brightness, up to max_sounds; a centroid band
+        (Hz, measured on the first 100 ms) keeps only hits of a certain brightness, so shouts can be told from thumps.
+        Each cut gets 2 ms fades, peak normalisation and a name "<prefix> <mode><n>" (prefix defaults to the file's
+        stem). The piece itself is not indexed. Returns the records and what was found."""
+        import soundfile as sf
+
+        from . import analysis as an
+
+        path = os.path.expanduser(path)
+        x, sr = sf.read(path, dtype="float32", always_2d=True)
+        m = x.mean(axis=1).astype(np.float64)
+        limit_s = max_seconds or {"hits": 2.0, "notes": 4.0, "phrases": 8.0}[mode]
+        label = prefix or os.path.splitext(os.path.basename(path))[0][:12]
+        cands: list[tuple[int, int]] = []
+        if mode == "hits":
+            hp = an.transients(m, sr, cutoff_hz=1500.0)
+            onsets = sorted(set(an.all_onsets(m, sr, rise_db=8.0, lookback_ms=50.0, refractory_ms=60.0, floor_db=-45.0, win_ms=5.0)
+                                + an.all_onsets(hp, sr, rise_db=9.0, lookback_ms=40.0, refractory_ms=50.0, floor_db=-50.0, win_ms=5.0)))
+            onsets = [o for i, o in enumerate(onsets) if i == 0 or o - onsets[i - 1] > int(0.06 * sr)]
+            win, lev = an.frame_levels_db(m, sr, 5.0)
+            for i, o in enumerate(onsets):
+                nxt = onsets[i + 1] if i + 1 < len(onsets) else len(m)
+                end = min(nxt, o + int(limit_s * sr), len(m))
+                seg_lev = lev[o // win: end // win]
+                if len(seg_lev):
+                    peak = float(seg_lev.max())
+                    below = np.nonzero(seg_lev < peak - 36.0)[0]
+                    if len(below):
+                        end = min(end, o + int(below[0]) * win + win)
+                a = max(0, o - int(0.002 * sr))
+                if end - a >= int(0.03 * sr):
+                    cands.append((a, end))
+        else:
+            min_s = 0.3 if mode == "notes" else 0.5
+            win, lev = an.frame_levels_db(m, sr, 10.0)
+            loud = lev > (-40.0 if mode == "notes" else -45.0)
+            i = 0
+            while i < len(loud):
+                if loud[i]:
+                    j = i
+                    while j < len(loud) and loud[j]:
+                        j += 1
+                    if (j - i) * win / sr >= min_s:
+                        cands.append((i * win, min(j * win, i * win + int(limit_s * sr))))
+                    i = j
+                else:
+                    i += 1
+        scored = []
+        for a, b in cands:
+            seg = m[a:b]
+            head = seg[: max(64, int(0.1 * sr))]
+            spec = np.abs(np.fft.rfft(head * np.hanning(len(head)))) ** 2
+            cen = float((np.fft.rfftfreq(len(head), 1 / sr) * spec).sum() / (spec.sum() + 1e-18))
+            scored.append({"start": a, "end": b, "peak_db": an.peak_db(seg), "rms_db": an.rms_db(seg), "seconds": (b - a) / sr, "centroid_hz": cen})
+        scored.sort(key=lambda c: -(c["peak_db"] if mode == "hits" else c["rms_db"] + 2.0 * math.log10(c["seconds"] + 0.1)))
+        kept: list[dict[str, Any]] = []
+        for c in scored:
+            if c["peak_db"] < -30.0:
+                continue
+            if (centroid_min_hz is not None and c["centroid_hz"] < centroid_min_hz) or (centroid_max_hz is not None and c["centroid_hz"] > centroid_max_hz):
+                continue
+            distinct = all(abs(math.log(c["seconds"] / k["seconds"])) > 0.15 or abs(math.log((c["centroid_hz"] + 50) / (k["centroid_hz"] + 50))) > 0.15 for k in kept)
+            if distinct:
+                kept.append(c)
+            if len(kept) >= max_sounds:
+                break
+        kept.sort(key=lambda c: c["start"])
+        f = max(1, int(sr * 0.002))
+        ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
+        records = []
+        for n, c in enumerate(kept, 1):
+            seg = np.array(x[c["start"]: c["end"]], dtype=np.float32, copy=True)
+            peak = float(np.max(np.abs(seg))) if len(seg) else 0.0
+            if peak > 0:
+                seg *= 10 ** (normalize_dbfs / 20.0) / peak
+            seg[:f] *= ramp[:, None]
+            seg[-f:] *= ramp[::-1][:, None]
+            name = f"{label} {mode[:-1] if mode != 'hits' else 'hit'}{n}"
+            rec = self.import_audio(seg, int(sr), name, {"original": path, "origin": origin, "extracted": {"mode": mode, "start_s": round(c["start"] / sr, 3), "seconds": round(c["seconds"], 3)}},
+                                    tags=list(tags or []) + ["extracted"], save=False)
+            records.append(rec)
+        self.save()
+        return {"source": path, "mode": mode, "candidates": len(scored), "kept": len(records), "records": records,
+                "cuts": [{"start_s": round(c["start"] / sr, 3), "seconds": round(c["seconds"], 3), "peak_dbfs": round(c["peak_db"], 1), "centroid_hz": round(c["centroid_hz"])} for c in kept]}
 
     def note_upload(self, slot: int, pcm: bytes, samplerate: int, channels: int, name: str, source_path: str | None) -> dict[str, Any]:
         rec = self.add_pcm(f"slot-{slot:03d}", pcm, samplerate, channels, name, slot,

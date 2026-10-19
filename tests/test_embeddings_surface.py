@@ -72,8 +72,9 @@ def never_online(monkeypatch):
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    """A KO_BRIDGE_HOME with two library sounds (raw PCM), one Lyria-style piece (kept twice, as the pieces script does),
-    a song take with three positions and its record."""
+    """A KO_BRIDGE_HOME with two library sounds (raw PCM), one imported WAV (a Lyria-style piece that became a library
+    record), a loose WAV under library/wav that is not a record, and a song take with three positions and its record:
+    only the three records belong to the corpus."""
     monkeypatch.setattr(C, "HOME", str(tmp_path))
     rng = np.random.default_rng(7)
     lib = L.Library()
@@ -90,8 +91,9 @@ def home(tmp_path, monkeypatch):
     wav_dir.mkdir(parents=True)
     sr = 44100
     piece = (rng.uniform(-0.3, 0.3, (int(6.0 * sr), 2))).astype(np.float32)
-    sf.write(wav_dir / "lyria-test-piece-full.wav", piece, sr, subtype="PCM_16")
-    sf.write(wav_dir / "lyria-test-piece.wav", piece, sr, subtype="PCM_16")
+    sf.write(tmp_path / "lyria-test-piece.wav", piece, sr, subtype="PCM_16")
+    lib.import_wav(str(tmp_path / "lyria-test-piece.wav"), tags=["lyria"], origin="test", name="test piece")
+    sf.write(wav_dir / "loose-not-a-record.wav", piece[: sr], sr, subtype="PCM_16")
     takes = tmp_path / "takes"
     takes.mkdir()
     bpm, bars = 120.0, 1
@@ -161,45 +163,47 @@ def test_windows_payloads_and_cost():
 def test_corpus_plan_build_and_staleness(home, never_online):
     lib = L.Library()
     items = EMB.corpus(lib)
-    kinds = sorted((it["kind"], it["id"]) for it in items)
-    assert kinds == [("piece", "piece:lyria-test-piece"), ("piece", "piece:lyria-test-piece-full"), ("sound", "slot-001"), ("sound", "slot-002"), ("take", "take:song-test")]
-    assert {it["id"] for it in EMB.corpus(lib, take_kinds=("all",))} >= {"take:notes-test", "take:song-test"}
+    import_id = next(rid for rid in lib.records if rid.startswith("wav-"))
+    assert sorted(it["id"] for it in items) == sorted(["slot-001", "slot-002", import_id]), "records only: no loose WAV, no take"
+    assert all(it["kind"] == "sound" for it in items)
     store = EMB.Store.load()
     status = EMB.index_status(store, lib)
-    assert not status["exists"] and status["stale"] and status["missing"] == 5 and "embed_sounds" in status["action"]
-    p = EMB.plan(items, store)
-    assert len(p["todo"]) == 5 and p["to_send"] == 4, "the piece kept twice is sent once"
-    assert p["by_kind"] == {"sound": 2, "piece": 2, "take": 1} and p["windows"] == 4 and p["requests_estimate"] == 1
-    assert p["cost"]["audio_seconds"] == pytest.approx(1.0 + 1.5 + 6.0 + 6.0, abs=0.05), "short sounds are billed at the minimum length"
+    assert not status["exists"] and status["stale"] and status["missing"] == 3 and "embed_sounds" in status["action"]
+    dup = {**next(it for it in items if it["id"] == import_id), "id": "dup-same-file"}
+    p = EMB.plan(items + [dup], store)
+    assert len(p["todo"]) == 4 and p["to_send"] == 3, "identical content under two ids is sent once"
+    assert p["by_kind"] == {"sound": 4} and p["windows"] == 3 and p["requests_estimate"] == 1
+    assert p["cost"]["audio_seconds"] == pytest.approx(1.0 + 1.5 + 6.0, abs=0.05), "short sounds are billed at the minimum length"
     emb = EMB.Embedder(request=fake_request, cache=False)
     summary = EMB.build(p, store, emb, progress=lambda _t: None)
-    assert summary["embedded"] == 4 and summary["requests"] == 1 and summary["items"] == 5 and summary["unreadable"] == []
+    assert summary["embedded"] == 3 and summary["requests"] == 1 and summary["items"] == 4 and summary["unreadable"] == []
     assert emb.audio_seconds_sent == pytest.approx(p["cost"]["audio_seconds"], abs=0.05)
     again = EMB.Store.load()
-    assert again.exists and set(again.ids) == {it["id"] for it in items}
-    assert np.allclose(again.vector("piece:lyria-test-piece"), again.vector("piece:lyria-test-piece-full")), "identical content, one vector"
+    assert again.exists and set(again.ids) == {it["id"] for it in items} | {"dup-same-file"}
+    assert np.allclose(again.vector(import_id), again.vector("dup-same-file")), "identical content, one vector"
     rec = again.items["slot-001"]
     assert rec["hash"] and rec["stat"] and rec["kind"] == "sound" and rec["slot"] == 1 and rec["prep_version"] == EMB.PREP_VERSION
     status = EMB.index_status(again, lib)
     assert not status["stale"] and status["missing"] == 0 and status["changed"] == 0 and "action" not in status
-    # nothing to do on a second plan
+    # nothing to do on a second plan, except the row that is not a record any more
     p2 = EMB.plan(EMB.corpus(lib), again)
-    assert p2["todo"] == [] and p2["skipped_unchanged"] == 5 and p2["cost"]["usd_estimate"] == 0
-    # a changed file, a new file and a deleted file
+    assert p2["todo"] == [] and p2["skipped_unchanged"] == 3 and p2["gone"] == ["dup-same-file"] and p2["cost"]["usd_estimate"] == 0
+    # a changed file, a new record and a deleted file
     pcm = home / "backups" / "20260101-000000" / "sounds" / "001.pcm"
     data = bytearray(pcm.read_bytes())
     data[:2] = b"\x10\x20"
     pcm.write_bytes(bytes(data))
     os.utime(pcm, (1, 1))
-    sf.write(home / "library" / "wav" / "new-piece.wav", np.zeros((44100, 1), np.float32), 44100, subtype="PCM_16")
-    os.remove(home / "library" / "wav" / "lyria-test-piece-full.wav")
+    sf.write(home / "new-sound.wav", np.random.default_rng(2).uniform(-0.2, 0.2, (44100, 1)).astype(np.float32), 44100, subtype="PCM_16")
+    new_id = lib.import_wav(str(home / "new-sound.wav"), name="new sound")["id"]
+    os.remove(lib.records[import_id]["source"]["path"])
     status = EMB.index_status(again, lib)
-    assert status["stale"] and status["missing"] == 1 and status["changed"] == 1 and status["gone"] == 1
-    assert status["missing_examples"] == ["piece:new-piece"] and status["changed_examples"] == ["slot-001"] and "embed_sounds" in status["action"]
+    assert status["stale"] and status["missing"] == 1 and status["changed"] == 1 and status["gone"] == 2
+    assert status["missing_examples"] == [new_id] and status["changed_examples"] == ["slot-001"] and "embed_sounds" in status["action"]
     p3 = EMB.plan(EMB.corpus(lib), again)
-    assert sorted(it["id"] for it in p3["todo"]) == ["piece:new-piece", "slot-001"] and p3["gone"] == ["piece:lyria-test-piece-full"]
+    assert sorted(it["id"] for it in p3["todo"]) == sorted([new_id, "slot-001"]) and sorted(p3["gone"]) == sorted(["dup-same-file", import_id])
     EMB.build(p3, again, EMB.Embedder(request=fake_request, cache=False))
-    assert "piece:lyria-test-piece-full" not in again.ids and not EMB.index_status(EMB.Store.load(), lib)["stale"]
+    assert import_id not in again.ids and "dup-same-file" not in again.ids and not EMB.index_status(EMB.Store.load(), lib)["stale"]
     # a preparation change makes everything stale
     again.meta["prep_version"] = EMB.PREP_VERSION - 1
     assert EMB.staleness(again, EMB.corpus(lib))["preparation_changed"] and EMB.plan(EMB.corpus(lib), again)["full_rebuild"]
@@ -312,11 +316,11 @@ def test_vibe_distance_per_song_position(home, never_online):
     assert [p["position"] for p in positions] == [1, 2, 3] and positions[1]["start_s"] == pytest.approx(2.0) and positions[2]["seconds"] == pytest.approx(2.0)
     assert EMB.song_positions({"kind": "pattern"}, 3.0) == [{"position": None, "start_s": 0.0, "seconds": 3.0}]
     lib = L.Library()
-    refs = [EMB.resolve_reference(r, lib) for r in ("a loud take", "1", str(home / "library" / "wav" / "lyria-test-piece.wav"), "song-test")]
-    assert [r["kind"] for r in refs] == ["text", "sound", "piece", "take"] and refs[2]["id"] == "piece:lyria-test-piece" and refs[3]["id"] == "take:song-test"
+    refs = [EMB.resolve_reference(r, lib) for r in ("a loud take", "1", str(home / "library" / "wav" / "loose-not-a-record.wav"), "song-test")]
+    assert [r["kind"] for r in refs] == ["text", "sound", "file", "take"] and refs[2]["id"].startswith("file:") and refs[3]["id"] == "take:song-test"
     emb = EMB.Embedder(request=fake_request, cache=False)
     out = EMB.vibe_distance(x, sr, refs, emb, positions=positions)
-    assert [r["reference"] for r in out["references"]] == ["a loud take", "slot-001 test sound 1", "lyria-test-piece.wav", "song-test"]
+    assert [r["reference"] for r in out["references"]] == ["a loud take", "slot-001 test sound 1", "loose-not-a-record.wav", "song-test"]
     for r in out["references"]:
         assert 0.0 <= r["distance"] <= 2.0 and len(r["per_position"]) == 3 and all(0.0 <= p["distance"] <= 2.0 for p in r["per_position"])
     loud = next(r for r in out["references"] if r["reference"] == "a loud take")
@@ -332,12 +336,12 @@ def test_script_dry_run_and_no_key_refusal(home, never_online, capsys, monkeypat
         runpy.run_path(SCRIPT, run_name="__main__")
     assert ex.value.code == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["to_embed"] == 5 and report["distinct_files_to_send"] == 4 and report["cost"]["usd_estimate"] > 0 and not report["store_exists"]
+    assert report["to_embed"] == 3 and report["distinct_files_to_send"] == 3 and report["cost"]["usd_estimate"] > 0 and not report["store_exists"]
     assert report["model"] == EMB.MODEL and report["dimension"] == EMB.DIMENSION
     monkeypatch.setattr(sys, "argv", ["embed_sounds.py", "--status"])
     with pytest.raises(SystemExit) as ex:
         runpy.run_path(SCRIPT, run_name="__main__")
-    assert ex.value.code == 0 and json.loads(capsys.readouterr().out)["missing"] == 5
+    assert ex.value.code == 0 and json.loads(capsys.readouterr().out)["missing"] == 3
     monkeypatch.setattr(sys, "argv", ["embed_sounds.py", "--yes"])
     with pytest.raises(SystemExit) as ex:
         runpy.run_path(SCRIPT, run_name="__main__")
@@ -349,14 +353,15 @@ def test_tools_over_mcp_without_an_index(home, never_online):
     async def go():
         async with Client(srv._server) as c:
             tools = {t.name: t for t in (await c.list_tools()).tools}
-            assert {"search_sounds", "find_similar_sounds", "vibe_distance", "library_status"} <= set(tools)
+            assert {"search_sounds", "find_similar_sounds", "vibe_distance", "library_status", "extract_sounds"} <= set(tools)
+            assert "kinds" not in tools["find_similar_sounds"].input_schema["properties"], "only library sounds are ever returned"
             assert tools["search_sounds"].input_schema["properties"]["semantic"]["default"] is False
             assert tools["find_similar_sounds"].annotations.read_only_hint is True and tools["vibe_distance"].annotations.read_only_hint is True
             assert "library" in tools["get_guide"].input_schema["properties"]["topic"]["enum"]
             r = await c.call_tool("get_guide", {"topic": "library"})
             assert "find_similar_sounds" in r.content[0].text and "embed_sounds" in r.content[0].text
             r = _data(await c.call_tool("search_sounds", {"query": "test sound", "semantic": True}))
-            assert r["mode"] == "words" and r["index"]["exists"] is False and "embed_sounds" in r["note"] and len(r["sounds"]) == 2
+            assert r["mode"] == "words" and r["index"]["exists"] is False and "embed_sounds" in r["note"] and len(r["sounds"]) == 3
             r = _data(await c.call_tool("search_sounds", {"query": "test sound 2"}))
             assert r["mode"] == "words" and r["sounds"][0]["slot"] == 2 and "index" not in r
             r = _data(await c.call_tool("find_similar_sounds", {"like": "1"}))
@@ -364,7 +369,7 @@ def test_tools_over_mcp_without_an_index(home, never_online):
             r = await c.call_tool("vibe_distance", {"take_id": "no-such-take", "references": ["lo-fi"]})
             assert r.is_error and "no take" in r.content[0].text
             r = _data(await c.call_tool("library_status", {}))
-            assert r["embeddings"]["exists"] is False and r["embeddings"]["missing"] == 5
+            assert r["embeddings"]["exists"] is False and r["embeddings"]["missing"] == 3
     anyio.run(go)
 
 
@@ -375,10 +380,10 @@ def test_tools_over_mcp_with_an_index_but_no_key(home, never_online):
     EMB.build(EMB.plan(EMB.corpus(lib), store), store, EMB.Embedder(request=fake_request, cache=False))
     r = srv.search_sounds(query="test sound", semantic=True)
     assert r["mode"] == "words" and "GEMINI_API_KEY" in r["note"] and r["index"]["exists"] and r["index"]["stale"] is False
-    r = srv.find_similar_sounds(like="2", kinds=["sound", "piece", "take"])
+    r = srv.find_similar_sounds(like="2")
     assert r["query"]["source"] == "index" and r["query"]["embedded_now"] is False and r["paid_requests"] == 0
     ids = [row["id"] for row in r["sounds"]]
-    assert "slot-002" not in ids and "slot-001" in ids and "take:song-test" in ids and all("similarity" in row for row in r["sounds"])
+    assert "slot-002" not in ids and "slot-001" in ids and len(ids) == 2 and all(row["id"] in lib.records for row in r["sounds"]), "library sounds only"
     r = srv.find_similar_sounds(like="2", max_seconds=1.0)
     assert [row["id"] for row in r["sounds"]] == ["slot-001"], "the library filters apply"
     with pytest.raises(Exception, match="GEMINI_API_KEY"):
@@ -387,3 +392,37 @@ def test_tools_over_mcp_with_an_index_but_no_key(home, never_online):
         srv.vibe_distance("song-test", ["lo-fi"])
     st = srv.get_status()
     assert st["embedding_index"]["exists"] and st["gemini"]["embedding_model"] == EMB.MODEL
+
+
+def test_extract_sounds_grows_the_library(home, never_online):
+    """A recording cut into hits and notes becomes library records (features, labels, tags) and corpus items."""
+    sr = 44100
+    rng = np.random.default_rng(9)
+    x = np.zeros(int(4.0 * sr), np.float32)
+    for i, (amp, tau) in enumerate(((0.9, 0.01), (0.5, 0.05), (0.9, 0.01), (0.7, 0.2), (0.5, 0.05), (0.9, 0.01))):
+        a = int((0.3 + 0.6 * i) * sr)
+        n = int(0.3 * sr)
+        x[a: a + n] += (amp * rng.uniform(-1, 1, n) * np.exp(-np.arange(n) / (tau * sr))).astype(np.float32)
+    sf.write(home / "beats.wav", x, sr, subtype="PCM_16")
+    lib = L.Library()
+    before = len(lib.records)
+    res = lib.extract_sounds(str(home / "beats.wav"), mode="hits", max_sounds=4, prefix="bt", tags=["lyria"], origin="test")
+    assert res["candidates"] >= 6 and 3 <= res["kept"] <= 4 and len(res["records"]) == res["kept"]
+    rec = res["records"][0]
+    assert rec["name"].startswith("bt hit") and "extracted" in rec["user_tags"] and "lyria" in rec["user_tags"]
+    assert rec["source"]["kind"] == "import" and rec["source"]["extracted"]["mode"] == "hits" and os.path.isfile(rec["source"]["path"])
+    assert 0.03 <= rec["features"]["seconds"] <= 2.0 and rec["features"]["peak_dbfs"] == pytest.approx(-1.0, abs=0.3)
+    assert len(L.Library().records) == before + res["kept"], "saved"
+    assert {it["id"] for it in EMB.corpus(L.Library())} >= {r["id"] for r in res["records"]}, "new records join the corpus"
+    tone = (0.6 * np.sin(2 * np.pi * 110.0 * np.arange(int(1.2 * sr)) / sr)).astype(np.float32)
+    sf.write(home / "note.wav", np.concatenate([np.zeros(sr // 2, np.float32), tone, np.zeros(sr // 2, np.float32)]), sr, subtype="PCM_16")
+    res2 = lib.extract_sounds(str(home / "note.wav"), mode="notes", prefix="nt")
+    assert res2["kept"] == 1 and res2["records"][0]["features"]["pitch_class"] == "A" and res2["records"][0]["name"] == "nt note1"
+    out = srv.extract_sounds(str(home / "note.wav"), mode="notes", prefix="again")
+    assert out["kept"] == 1 and "embed_sounds" in out["note"] and out["sounds"][0]["id"] == res2["records"][0]["id"], "the same cut twice is one record"
+    bright = lib.extract_sounds(str(home / "beats.wav"), mode="hits", max_sounds=8, prefix="br", centroid_min_hz=2000)
+    assert bright["kept"] >= 1 and all(c["centroid_hz"] >= 2000 for c in bright["cuts"]), "the centroid band keeps only bright hits"
+    gone = srv.forget_sound(res2["records"][0]["id"], delete_file=True)
+    assert gone["forgotten"] == res2["records"][0]["id"] and gone["file_deleted"] and L.Library().get(res2["records"][0]["id"]) is None
+    with pytest.raises(Exception, match="delete_sound"):
+        srv.forget_sound("1")   # a device slot is not forgotten, it is deleted from the device

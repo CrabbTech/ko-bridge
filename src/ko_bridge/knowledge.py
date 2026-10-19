@@ -124,20 +124,28 @@ LIBRARY = """Finding sounds: three views of the same library, each right for a d
    ground truth for anything a number answers: a kick under 0.3 s, a sub in E, a hat brighter than 5 kHz, a stereo pad
    over two seconds, what is loaded on the device (on_device), pitch_class for concert events. Pitches are measured,
    not read from the device's root note, and can be a semitone off on low subs: say which slot you chose and why.
-2. Meaning (search_sounds with semantic=True). Every sound, Lyria piece and song render has a Gemini Embedding 2 vector
-   (gemini-embedding-2, text and audio in one space) built by Tyler's scripts/embed_sounds.py. A query in words
+2. Meaning (search_sounds with semantic=True). Every library sound has a Gemini Embedding 2 vector (gemini-embedding-2,
+   text and audio in one space) built by Tyler's scripts/embed_sounds.py; the index holds the library and nothing
+   else, so no past song steers a choice. A query in words
    ("a dusty boom bap snare with vinyl crackle", "warm Rhodes stab", "a shaker that sits behind a trip hop groove") is
    embedded by one request inside this process (a fraction of a cent, cached) and ranked by cosine similarity, with the
    same filters applied, so "semantic=True, labels=['snare'], max_seconds=0.4" is the usual shape: the filters keep the
    numbers honest and the meaning picks the character. `similarity` is relative: compare rows against each other, not
    against a threshold. Meaning cannot see the length, pitch or level of a sound; the features can.
-3. Example (find_similar_sounds). Give a slot number, a library id, a take id, a WAV path, a piece id or words, with
-   start_s/seconds for a moment inside a long file: the nearest sounds come back, the example itself left out. kinds
-   widens the search to the indexed Lyria pieces and takes ("what did we already render that sounds like this").
-   An indexed example costs nothing; a window or a new file is embedded now (about $0.00016 per audio second).
+3. Example (find_similar_sounds). Give a slot number, a library id, a take id, a WAV path or words, with
+   start_s/seconds for a moment inside a long file: the nearest library sounds come back, the example itself left out.
+   A library sound as the example costs nothing; a take, a file or a window is embedded now (about $0.00016 per
+   audio second).
+
+Growing the library (extract_sounds). Generated or recorded material belongs in a song as library sounds, never as a
+loop played back: a Lyria piece, a sampled break or a recording goes through extract_sounds (hits: transient one-shots;
+notes: held pitched notes; phrases) and each cut becomes a library record with measured features, ready for
+search_sounds, load_sound and the sequencer's grid. The sequencer places every hit itself (16th steps, 4-tick clock
+positions, measured within 2 ms); a chopped loop carries its own timing and tempo error into the track, which is what
+"the rhythms do not line up" means. After extracting, ask Tyler to run scripts/embed_sounds.py (incremental, cents).
 
 The vector index lives beside the library (library/embeddings.npz). Every semantic result carries `index`: when it is
-missing or stale (sounds, pieces or takes added since the script ran; `missing`, `changed`, `action`), say so and ask
+missing or stale (sounds added or changed since the script ran; `missing`, `changed`, `action`), say so and ask
 Tyler to run `uv run python scripts/embed_sounds.py` (incremental, under a dollar for the whole corpus; a Claude
 session cannot run paid calls). Until then the tools fall back to word matches (`mode` says "words") or answer from
 the vectors that exist. Without GEMINI_API_KEY no request is made and `note` says why.
