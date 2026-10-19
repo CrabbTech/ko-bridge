@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field as Param
 
 from . import chopper as CH
 from . import config as C
+from . import embeddings as EMB
 from . import gemini_producer as GP
 from . import groove as GR
 from . import knowledge, player
@@ -109,7 +110,7 @@ Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
 SampleRate = Literal[26250, 32000, 46875, 48000]
-GuideTopic = Literal["quickstart", "device", "project", "human"]
+GuideTopic = Literal["quickstart", "device", "project", "library", "human"]
 HumanStepTopic = Literal[tuple(sorted(knowledge.HUMAN_STEPS))]
 MidiClock = Literal["unknown", "off", "in", "out"]
 
@@ -268,8 +269,14 @@ def get_status() -> dict[str, Any]:
             _device_lock.release()
     secrets = C.load_secrets()
     out["gemini"] = {"api_key": "set" if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "missing",
-                     "secrets_file": secrets.get("file"), "lyria_model": GP.LYRIA_MODEL,
-                     "note": "generate_lyria_chop_group and the Gemini paths of compile_beat_with_gemini / critique_take need the key; the other two fall back to labelled no-model paths without it"}
+                     "secrets_file": secrets.get("file"), "lyria_model": GP.LYRIA_MODEL, "embedding_model": EMB.MODEL,
+                     "note": "generate_lyria_chop_group, the Gemini paths of compile_beat_with_gemini / critique_take and the semantic sound tools "
+                             "(search_sounds semantic=True, find_similar_sounds, vibe_distance) need the key; compile and critique fall back to labelled no-model paths without it"}
+    try:
+        idx = EMB.index_status()
+        out["embedding_index"] = {k: idx.get(k) for k in ("exists", "items", "built", "stale", "missing", "changed", "action") if idx.get(k) is not None}
+    except Exception as e:   # the status must never fail because of the vector store
+        out["embedding_index"] = {"error": f"{type(e).__name__}: {e}"}
     if cfg.midi_clock != "in":
         out["notes_for_human"] = ["play_pattern needs MIDI clock set to receive on the device: human_steps('midi_clock_in'), then set_config(midi_clock='in')"]
     return out
@@ -277,7 +284,7 @@ def get_status() -> dict[str, Any]:
 
 @mcp.tool(annotations=RO)
 def get_guide(topic: GuideTopic = "quickstart") -> str:
-    """Reference: quickstart (a beat in five moves), device (what was verified on the real EP-133), project (the write_project spec), human (the human_steps topics)."""
+    """Reference: quickstart (a beat in five moves), device (what was verified on the real EP-133), project (the write_project spec), library (finding sounds: measured features, labels, meaning and examples; vibe distance), human (the human_steps topics)."""
     return knowledge.guide(topic)
 
 
@@ -810,17 +817,120 @@ Bank = Literal["kick", "snare", "hat", "perc", "bass", "melodic", "user"]
 
 @mcp.tool(annotations=RO)
 def library_status() -> dict[str, Any]:
-    """The companion sample library: how many sounds are indexed (device slots from the last backup, imports, uploads), how many are loaded on the device, and when it was built."""
-    return L.Library().status()
+    """The companion sample library: how many sounds are indexed (device slots from the last backup, imports, uploads), how many are loaded on the device, when it was built, and the state of the vector index behind the semantic tools (missing or stale means: ask Tyler to run scripts/embed_sounds.py)."""
+    lib = L.Library()
+    return {**lib.status(), "embeddings": EMB.index_status(library=lib)}
+
+
+SemanticKind = Literal["sound", "piece", "take"]
+
+
+def _filters(labels, exclude, min_seconds, max_seconds, pitched, bank, on_device, pitch_class) -> dict[str, Any]:
+    return {"labels": labels, "exclude": exclude, "min_seconds": min_seconds, "max_seconds": max_seconds, "pitched": pitched, "bank": bank,
+            "on_device": on_device, "pitch_class": pitch_class}
+
+
+def _index_summary(status: dict[str, Any]) -> dict[str, Any]:
+    keys = ("exists", "items", "windows", "built", "model", "dimension", "stale", "missing", "changed", "gone", "preparation_changed", "missing_examples", "note", "action")
+    return {k: status[k] for k in keys if k in status and (status[k] not in (None, [], 0, False) or k in ("exists", "items", "stale"))}
+
+
+def _semantic_rows(hits: list[tuple[str, float]], lib: L.Library, store: EMB.Store) -> list[dict[str, Any]]:
+    rows = []
+    for rid, sim in hits:
+        rec = lib.records.get(rid)
+        if rec is not None:
+            row = L.Library.row(rec)
+        else:
+            it = store.items.get(rid, {})
+            row = {"id": rid, "kind": it.get("kind"), "name": it.get("name"), "path": it.get("path"), "seconds": it.get("seconds"), "take_kind": it.get("take_kind")}
+        row["similarity"] = round(sim, 4)
+        rows.append(row)
+    return rows
 
 
 @mcp.tool(annotations=RO)
 def search_sounds(query: str | None = None, labels: list[str] | None = None, exclude: list[str] | None = None,
                   min_seconds: float | None = None, max_seconds: float | None = None, pitched: bool | None = None,
-                  bank: Bank | None = None, on_device: bool | None = None, pitch_class: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
-    """Find sounds by words in their name or labels, by labels (a category such as kick, snare, hat_closed, hat_open, bass, reese, chord, pad, vocal, fx, plus descriptors such as short, long, punchy, bright, dark, tonal, noisy, stereo, and bank:kick..bank:melodic), by length, pitch, bank, or whether they are loaded on the device. list_labels shows every label with counts."""
-    return L.Library().search(query=query, labels=labels, exclude=exclude, min_seconds=min_seconds, max_seconds=max_seconds, pitched=pitched,
-                              bank=bank, on_device=on_device, pitch_class=pitch_class, limit=limit)
+                  bank: Bank | None = None, on_device: bool | None = None, pitch_class: str | None = None, limit: int = 25,
+                  semantic: bool = False) -> dict[str, Any]:
+    """Find sounds by words in their name or labels, by labels (a category such as kick, snare, hat_closed, hat_open, bass, reese, chord, pad, vocal, fx, plus descriptors such as short, long, punchy, bright, dark, tonal, noisy, stereo, and bank:kick..bank:melodic), by length, pitch, bank, or whether they are loaded on the device. list_labels shows every label with counts.
+    semantic=True ranks by meaning instead: the query is embedded with gemini-embedding-2 by one request inside this process (a fraction of a cent, cached by its words) and compared by cosine similarity with the vectors of every sound Tyler's embed_sounds script indexed; the filters still apply and each row carries `similarity`. `mode` says which ranking answered: without the vector index or without GEMINI_API_KEY the word search answers and `index`/`note` say what is missing (only Tyler can run the script). Use words or labels for what the measurements know (length, pitch, bank, brightness) and meaning for character ("dusty boom bap snare", "warm Rhodes stab")."""
+    lib = L.Library()
+    filters = _filters(labels, exclude, min_seconds, max_seconds, pitched, bank, on_device, pitch_class)
+    if not semantic or not (query or "").strip():
+        out: dict[str, Any] = {"mode": "words", "sounds": lib.search(query=query, limit=limit, **filters)}
+        if semantic:
+            out["note"] = "semantic search needs a query; the filters alone answered"
+        return out
+    store = EMB.Store.load()
+    status = EMB.index_status(store, lib)
+    if not store.exists:
+        return {"mode": "words", "sounds": lib.search(query=query, limit=limit, **filters), "index": _index_summary(status),
+                "note": f"no vector index, so these are word matches: {status['action']}"}
+    emb = EMB.Embedder()
+    try:
+        qvec = emb.embed_text(query)
+    except GP.GeminiUnavailable as e:
+        return {"mode": "words", "sounds": lib.search(query=query, limit=limit, **filters), "index": _index_summary(status),
+                "note": f"the query could not be embedded ({e}), so these are word matches"}
+    hits = store.search(qvec, limit=limit, kinds=("sound",), keep=lambda rid, _rec: rid in lib.records and L.Library.matches(lib.records[rid], **filters))
+    out = {"mode": "meaning", "query": query, "sounds": _semantic_rows(hits, lib, store), "index": _index_summary(status),
+           "paid_requests": emb.requests, "embedded_now": emb.embedded_now}
+    if status.get("stale"):
+        out["note"] = f"the vector index is stale ({status.get('missing', 0)} sounds, pieces or takes missing, {status.get('changed', 0)} changed): {status['action']}"
+    return out
+
+
+@mcp.tool(annotations=RO)
+def find_similar_sounds(like: str, start_s: float | None = None, seconds: float | None = None, kinds: list[SemanticKind] | None = None,
+                        labels: list[str] | None = None, exclude: list[str] | None = None, min_seconds: float | None = None, max_seconds: float | None = None,
+                        pitched: bool | None = None, bank: Bank | None = None, on_device: bool | None = None, pitch_class: str | None = None,
+                        limit: int = 15) -> dict[str, Any]:
+    """Sounds that sound like an example, by cosine similarity in gemini-embedding-2's space. `like` is a library sound (a slot number or id), a take id, a WAV path, an embedded piece id ("piece:<name>"), or words. An indexed sound or take uses its stored vector (free); anything else, and any window (start_s/seconds, for a moment inside a piece or a render), is embedded now inside this process (about $0.00016 per second of audio, cached, said in `query`). `kinds` widens the results from library sounds to the Lyria pieces and the takes Tyler's script indexed; the library filters apply to sounds, the length filters to everything. The result says when the index is missing or stale, which only Tyler's embed_sounds script fixes; the example itself is left out of the results."""
+    lib = L.Library()
+    store = EMB.Store.load()
+    status = EMB.index_status(store, lib)
+    if not store.exists:
+        return {"query": {"like": like}, "sounds": [], "index": _index_summary(status), "note": f"no vector index, nothing to compare against: {status['action']}"}
+    ref = EMB.resolve_reference(like, lib, store)
+    emb = EMB.Embedder()
+    qvec, how = EMB.reference_vector(ref, emb, store, start_s=start_s, seconds=seconds)
+    filters = _filters(labels, exclude, min_seconds, max_seconds, pitched, bank, on_device, pitch_class)
+    wanted = tuple(kinds or ("sound",))
+
+    def keep(rid: str, rec: dict[str, Any]) -> bool:
+        if rec.get("kind") == "sound":
+            return rid in lib.records and L.Library.matches(lib.records[rid], **filters)
+        secs = rec.get("seconds") or 0.0
+        return (min_seconds is None or secs >= min_seconds) and (max_seconds is None or secs <= max_seconds)
+
+    hits = store.search(qvec, limit=limit, kinds=wanted, keep=keep, exclude={ref.get("id")} if ref.get("id") else None)
+    out = {"query": {"like": like, "kind": ref["kind"], "id": ref.get("id"), "label": ref["label"], **how}, "kinds": list(wanted),
+           "sounds": _semantic_rows(hits, lib, store), "index": _index_summary(status), "paid_requests": emb.requests, "embedded_now": emb.embedded_now}
+    if status.get("stale"):
+        out["note"] = f"the vector index is stale ({status.get('missing', 0)} items missing, {status.get('changed', 0)} changed), so some sounds cannot appear: {status['action']}"
+    return out
+
+
+@mcp.tool(annotations=RO)
+def vibe_distance(take_id: str, references: list[str], per_position: bool = True) -> dict[str, Any]:
+    """How far a recorded take sits from each reference in gemini-embedding-2's space (distance = 1 - cosine similarity; smaller is closer), beside the 4-band spectral report. A reference is a genre or mood description in words, a reference audio file (WAV path), a library sound, an indexed piece or another take. A song render is measured per position too (each scene's span of the stitched WAV, from the take's record), so the result shows where the track drifts from the brief. The take and its positions are embedded now inside this process (about $0.00016 per second of audio, so a cent or two for a song, cached for repeats); an indexed reference costs nothing. Distances say character, not tuning or timing: measure_take and critique_take keep those."""
+    info = get_take(take_id)
+    if not references:
+        raise ValueError("give at least one reference: words (a genre or mood), a WAV path, a library sound, a piece id or a take id")
+    x, sr = EMB.read_audio(info["wav"])
+    lib = L.Library()
+    store = EMB.Store.load()
+    refs = [EMB.resolve_reference(r, lib, store) for r in references]
+    positions = EMB.song_positions(info, len(x) / sr) if per_position else None
+    if positions is not None and len(positions) < 2:
+        positions = None
+    out = EMB.vibe_distance(x, sr, refs, EMB.Embedder(), positions=positions, store=store)
+    out["take_id"] = take_id
+    out["take_kind"] = info.get("kind")
+    out["index"] = {"exists": store.exists, "items": len([r for r in store.items.values() if not r.get("parent")])}
+    return out
 
 
 @mcp.tool(annotations=RO)

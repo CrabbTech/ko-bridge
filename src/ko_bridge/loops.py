@@ -3,7 +3,10 @@
 A Lyria generation is a minute of song-shaped music, not a loop: the first bars are usually a quiet intro and the stated
 tempo is approximate (a request for 90 BPM came back at 91.85). `estimate_bpm` reads the tempo off the onset train and
 `pick_loops` ranks candidate windows of `bars` bars that start on an onset by level, transient density and how cleanly
-the window closes on another onset, so the chopper gets material with attacks in it.
+the window closes on another onset, so the chopper gets material with attacks in it. `pick_loops_on_brief` (or
+`pick_loops(..., prompt=...)`) re-ranks those candidates by how much each window sounds like the piece's brief, with
+Gemini Embedding 2 (a paid call: one text embedding and one audio embedding per candidate, at most `candidates` of
+them, a cent or two per piece).
 """
 from __future__ import annotations
 
@@ -69,9 +72,15 @@ def estimate_bpm(x: np.ndarray, sr: int, hint: float | None = None, lo: float = 
     return {"bpm": round(float(bpm), 2), "confidence": round(float(max(0.0, min(1.0, best["score"]))), 3), "candidates": cands[:6]}
 
 
-def pick_loops(x: np.ndarray, sr: int, bpm: float, bars: int = 2, top: int = 5, min_start_s: float = 0.0, beats_per_bar: int = 4) -> list[dict[str, Any]]:
+def pick_loops(x: np.ndarray, sr: int, bpm: float, bars: int = 2, top: int = 5, min_start_s: float = 0.0, beats_per_bar: int = 4,
+               prompt: str | None = None, brief_weight: float = 0.5, candidates: int = 8, embedder=None) -> list[dict[str, Any]]:
     """Rank windows of `bars` bars at `bpm` that start on an onset. Score: level, high-band transient count, a strong
-    attack at the start, an onset near the window's end (so the loop closes), and a penalty for a silent tail."""
+    attack at the start, an onset near the window's end (so the loop closes), and a penalty for a silent tail.
+    With `prompt` (the piece's brief) the top `candidates` are re-ranked by pick_loops_on_brief (Gemini Embedding 2,
+    paid), the brief weighing `brief_weight` of the final score."""
+    if prompt:
+        return pick_loops_on_brief(x, sr, bpm, bars=bars, prompt=prompt, top=top, candidates=candidates, weight=brief_weight,
+                                   min_start_s=min_start_s, beats_per_bar=beats_per_bar, embedder=embedder)
     m = an.mono(x).astype(np.float64)
     loop_s = bars * beats_per_bar * 60.0 / float(bpm)
     loop_n = int(round(loop_s * sr))
@@ -105,6 +114,43 @@ def pick_loops(x: np.ndarray, sr: int, bpm: float, bars: int = 2, top: int = 5, 
         if len(kept) >= top:
             break
     return kept
+
+
+def pick_loops_on_brief(x: np.ndarray, sr: int, bpm: float, bars: int = 2, prompt: str = "", top: int = 5, candidates: int = 8,
+                        weight: float = 0.5, min_start_s: float = 0.0, beats_per_bar: int = 4, embedder=None) -> list[dict[str, Any]]:
+    """pick_loops' best `candidates` windows re-ranked by how much each sounds like `prompt`: the brief is embedded once
+    (text) and every candidate window once (audio) with Gemini Embedding 2, the cosine similarities and the acoustic
+    scores are each spread over 0..1 within the candidate set and blended (`weight` on the brief), and the rows come
+    back in pick_loops' shape with `score` = the blend, plus `acoustic_score`, `similarity` and `brief_rank`. A paid
+    call of about a cent per piece (eight windows of a few bars); the query cache makes a repeat free. Without a key
+    or on a failed request this raises (GeminiUnavailable / EmbeddingError), it never pretends to have listened."""
+    from . import embeddings as EMB
+
+    n_cand = max(1, min(int(candidates), 12))
+    cands = pick_loops(x, sr, bpm, bars=bars, top=n_cand, min_start_s=min_start_s, beats_per_bar=beats_per_bar)
+    if not cands or "note" in cands[0] or not prompt.strip():
+        return cands[:top]
+    emb = embedder or EMB.Embedder()
+    tvec = emb.embed_text(prompt)
+    clips = [(x[int(round(c["start_s"] * sr)): int(round((c["start_s"] + c["seconds"]) * sr))], sr) for c in cands]
+    avecs = emb.embed_audio(clips, labels=[f"window {c['start_s']} s" for c in cands])
+    sims = np.array([EMB.cosine(tvec, v) for v in avecs], dtype=np.float64)
+    acoustic = np.array([c["score"] for c in cands], dtype=np.float64)
+
+    def spread(a: np.ndarray) -> np.ndarray:
+        span = float(a.max() - a.min())
+        return (a - a.min()) / span if span > 1e-9 else np.full_like(a, 0.5)
+
+    w = float(min(1.0, max(0.0, weight)))
+    blend = (1.0 - w) * spread(acoustic) + w * spread(sims)
+    rows = []
+    for i, c in enumerate(cands):
+        rows.append({**c, "score": round(float(blend[i]), 3), "acoustic_score": c["score"], "acoustic_rank": i + 1,
+                     "similarity": round(float(sims[i]), 4), "brief_weight": w})
+    rows.sort(key=lambda r: -r["score"])
+    for rank, r in enumerate(rows, 1):
+        r["brief_rank"] = rank
+    return rows[:top]
 
 
 def cut_loop(x: np.ndarray, sr: int, start_s: float, seconds: float, preroll_ms: float = 8.0, fade_ms: float = 4.0) -> np.ndarray:

@@ -38,12 +38,13 @@ def test_index_covers_the_device_and_labels_make_sense(lib):
 
 
 def test_search_and_tags_over_the_server(lib):
-    rows = srv.search_sounds(query="snare", max_seconds=0.3, limit=5)
-    assert rows and all(r["seconds"] <= 0.3 for r in rows)
+    res = srv.search_sounds(query="snare", max_seconds=0.3, limit=5)
+    rows = res["sounds"]
+    assert res["mode"] == "words" and rows and all(r["seconds"] <= 0.3 for r in rows)
     srv.tag_sound("111", add=["jungle-snare"])
-    assert srv.search_sounds(labels=["jungle-snare"])[0]["slot"] == 111
+    assert srv.search_sounds(labels=["jungle-snare"])["sounds"][0]["slot"] == 111
     srv.tag_sound("111", remove=["jungle-snare"])
-    assert not srv.search_sounds(labels=["jungle-snare"])
+    assert not srv.search_sounds(labels=["jungle-snare"])["sounds"]
     if lib.get(600) is not None:
         assert srv.describe_library_sound("600")["features"]["pitch_class"] == "A", "the spike's 880 Hz test tone"
 
@@ -57,7 +58,7 @@ def test_import_then_load_and_delete(tmp_path):
     rows = srv.import_sounds([str(wav)], tags=["test"], origin="synthesised in tests", license_note="none needed")
     assert rows and rows[0]["slot"] is None and "test" in rows[0]["tags"]
     rid = rows[0]["id"]
-    assert srv.search_sounds(labels=["test"], on_device=False)[0]["id"] == rid
+    assert srv.search_sounds(labels=["test"], on_device=False)["sounds"][0]["id"] == rid
     from .conftest import device_allowed
     if not device_allowed():
         pytest.skip("device not allowed for this run (KO_BRIDGE_DEVICE_TESTS=1 and a connected EP-133): load/delete not exercised")

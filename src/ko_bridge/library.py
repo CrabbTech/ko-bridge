@@ -560,32 +560,43 @@ class Library:
         return {"labels": {k: {"count": counts[k], "examples": examples[k]} for k in sorted(counts, key=lambda k: -counts[k])},
                 "categories": list(CATEGORIES), "descriptors": list(DESCRIPTORS)}
 
+    @staticmethod
+    def matches(rec: dict[str, Any], labels: list[str] | None = None, exclude: list[str] | None = None,
+                min_seconds: float | None = None, max_seconds: float | None = None, pitched: bool | None = None,
+                bank: str | None = None, on_device: bool | None = None, pitch_class: str | None = None) -> bool:
+        """The filters of `search` (labels, length, pitch, bank, loaded on the device) applied to one record, so a
+        semantic ranking can use the same ones."""
+        f = rec.get("features", {})
+        labs = set(rec.get("labels", [])) | set(rec.get("user_tags", []))
+        want = {l.lower() for l in (labels or [])}
+        avoid = {l.lower() for l in (exclude or [])}
+        if want and not want <= labs:
+            return False
+        if avoid & labs:
+            return False
+        if bank and rec.get("bank") != bank:
+            return False
+        if on_device is not None and (rec.get("slot") is not None) != on_device:
+            return False
+        if min_seconds is not None and f.get("seconds", 0) < min_seconds:
+            return False
+        if max_seconds is not None and f.get("seconds", 0) > max_seconds:
+            return False
+        if pitched is not None and (f.get("pitch_confidence", 0) > 0.5) != pitched:
+            return False
+        if pitch_class and f.get("pitch_class") != pitch_class:
+            return False
+        return True
+
     def search(self, query: str | None = None, labels: list[str] | None = None, exclude: list[str] | None = None,
                min_seconds: float | None = None, max_seconds: float | None = None, pitched: bool | None = None,
                bank: str | None = None, on_device: bool | None = None, pitch_class: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
-        want = {l.lower() for l in (labels or [])}
-        avoid = {l.lower() for l in (exclude or [])}
         words = [w for w in re.split(r"[\s,]+", (query or "").lower()) if w]
         rows = []
         for rec in self.records.values():
-            f = rec.get("features", {})
+            if not self.matches(rec, labels, exclude, min_seconds, max_seconds, pitched, bank, on_device, pitch_class):
+                continue
             labs = set(rec.get("labels", [])) | set(rec.get("user_tags", []))
-            if want and not want <= labs:
-                continue
-            if avoid & labs:
-                continue
-            if bank and rec.get("bank") != bank:
-                continue
-            if on_device is not None and (rec.get("slot") is not None) != on_device:
-                continue
-            if min_seconds is not None and f.get("seconds", 0) < min_seconds:
-                continue
-            if max_seconds is not None and f.get("seconds", 0) > max_seconds:
-                continue
-            if pitched is not None and (f.get("pitch_confidence", 0) > 0.5) != pitched:
-                continue
-            if pitch_class and f.get("pitch_class") != pitch_class:
-                continue
             score = 0.0
             text = f"{rec.get('name') or ''} {rec.get('auto_name') or ''} {rec.get('character') or ''} {' '.join(labs)}".lower()
             for w in words:

@@ -8,6 +8,8 @@ QUICKSTART = """ko-bridge quickstart: a beat on the EP-133 in five moves.
 2. list_sounds: the shared library (slots 1-999, 128 MB). Factory banks: kicks 1-99, snares 100-199, hats 200-299,
    perc 300-399, bass 400-499, melodic 500-599. User sounds live above 600 but the range is NOT free by default:
    the list shows what is occupied and the first free slots. upload_sound puts a WAV into a free slot (byte-verified).
+   To choose sounds, search_sounds (words, labels and measured features; semantic=True for meaning), find_similar_sounds
+   (by example) and describe_library_sound: get_guide("library") says which to use when.
 3. describe_project(n): what slot n holds. Pick an expendable slot (ask the human; get_status shows one if declared).
 4. write_project(n, spec): pads (group A-D, keypad label "." "0" "enter" "1".."9", slot, trim, root, release, play
    mode), patterns (group, number, bars, events by 16th step or tick, fader lanes), the scene, BPM, FX. The bridge
@@ -113,7 +115,46 @@ HUMAN_STEPS = {
     "never": "Never: SHIFT+ERASE while powering on (formats the drive and erases all sounds). The bridge never writes settings and never formats.",
 }
 
-GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT,
+LIBRARY = """Finding sounds: three views of the same library, each right for a different question.
+
+1. Measured features (search_sounds with words, labels and filters; describe_library_sound for one sound). The library
+   measured every sound from its audio: length, attack and decay, sustain, brightness (spectral centroid), low/high
+   energy shares, flatness (tonal vs noisy), pitch with its confidence. Labels come from TE's names when they say
+   something ("closed hat mid", label_source "name") and from the measurements otherwise ("guessed"). This is the
+   ground truth for anything a number answers: a kick under 0.3 s, a sub in E, a hat brighter than 5 kHz, a stereo pad
+   over two seconds, what is loaded on the device (on_device), pitch_class for concert events. Pitches are measured,
+   not read from the device's root note, and can be a semitone off on low subs: say which slot you chose and why.
+2. Meaning (search_sounds with semantic=True). Every sound, Lyria piece and song render has a Gemini Embedding 2 vector
+   (gemini-embedding-2, text and audio in one space) built by Tyler's scripts/embed_sounds.py. A query in words
+   ("a dusty boom bap snare with vinyl crackle", "warm Rhodes stab", "a shaker that sits behind a trip hop groove") is
+   embedded by one request inside this process (a fraction of a cent, cached) and ranked by cosine similarity, with the
+   same filters applied, so "semantic=True, labels=['snare'], max_seconds=0.4" is the usual shape: the filters keep the
+   numbers honest and the meaning picks the character. `similarity` is relative: compare rows against each other, not
+   against a threshold. Meaning cannot see the length, pitch or level of a sound; the features can.
+3. Example (find_similar_sounds). Give a slot number, a library id, a take id, a WAV path, a piece id or words, with
+   start_s/seconds for a moment inside a long file: the nearest sounds come back, the example itself left out. kinds
+   widens the search to the indexed Lyria pieces and takes ("what did we already render that sounds like this").
+   An indexed example costs nothing; a window or a new file is embedded now (about $0.00016 per audio second).
+
+The vector index lives beside the library (library/embeddings.npz). Every semantic result carries `index`: when it is
+missing or stale (sounds, pieces or takes added since the script ran; `missing`, `changed`, `action`), say so and ask
+Tyler to run `uv run python scripts/embed_sounds.py` (incremental, under a dollar for the whole corpus; a Claude
+session cannot run paid calls). Until then the tools fall back to word matches (`mode` says "words") or answer from
+the vectors that exist. Without GEMINI_API_KEY no request is made and `note` says why.
+
+Judging a render: critique_take gives the measured 4-band balance (and a Gemini 3.1 Pro listening critique when the key
+is set), measure_take the timing against the grid, vibe_distance the character: distance (1 - cosine) of a take, per
+song position when it is a song, to references you choose, in words ("1990s Bristol trip hop, dusty and slow") or as
+audio (a Lyria piece, a reference WAV, an earlier take). Read distances relatively: which reference is nearest, which
+position drifts, how v2 moved against v1 with the same references. Spectral numbers answer mix questions (dull top,
+thin sub); distances answer whether it sounds like the brief. Neither replaces listening: listen_to_take / the WAV path.
+
+Window picking for Lyria pieces (ko_bridge.loops): pick_loops ranks bar-aligned windows acoustically (level, attacks,
+a clean close); pick_loops(..., prompt=<the piece's brief>) or pick_loops_on_brief re-ranks the best eight by how much
+each window sounds like the brief (one text embedding, eight audio embeddings, about a cent a piece), `score` becoming
+the blend and `acoustic_score` / `similarity` / `brief_weight` kept beside it. Song scripts opt in by passing the prompt."""
+
+GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY,
           "human": "Topics for human_steps: " + ", ".join(sorted(HUMAN_STEPS))}
 
 
