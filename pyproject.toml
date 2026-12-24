@@ -42,6 +42,10 @@ synth = [
 testpaths = ["tests"]
 addopts = "-ra -s"
 filterwarnings = ["ignore::DeprecationWarning:sounddevice"]
+markers = [
+    "device: needs the EP-133 connected over USB and KO_BRIDGE_DEVICE_TESTS=1",
+    "paid: sends a real Gemini request (a fraction of a cent) and needs KO_BRIDGE_PAID_TESTS=1",
+]
 
 [tool.uv.sources]
 # Community EP-series SysEx protocol (MIT). Pinned to the commit whose docs the spike was read against.

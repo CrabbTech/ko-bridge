@@ -2,10 +2,8 @@
 against an Interaction built from a real WAV, the labelled no-model paths, the request schemas google-genai accepts, the
 trim default of a pad, and what a client sees when Lyria is unavailable. Nothing here spends money or touches the EP-133."""
 import base64
-import glob
 import io
 import json
-import os
 
 import anyio
 import numpy as np
@@ -17,6 +15,8 @@ from ko_bridge import config as C
 from ko_bridge import gemini_producer as GP
 from ko_bridge import project as PJ
 from ko_bridge import server as srv
+
+from .virtual_ep133 import make_project
 
 genai = pytest.importorskip("google.genai", reason="the gemini extra is not installed (uv sync --extra gemini)")
 from google.genai import interactions as I  # noqa: E402
@@ -120,10 +120,7 @@ def test_lyria_tool_reports_the_missing_key_over_mcp(no_key):
 
 
 def test_pad_trim_default_is_the_rest_of_the_sample():
-    tars = sorted(glob.glob(os.path.join(C.HOME, "backups", "*", "projects", "P02.tar")))
-    if not tars:
-        pytest.skip("no backup archive to compile over")
-    base = open(tars[-1], "rb").read()
+    base = make_project(scenes=1)
 
     def pad(**kw):
         tar, _doc = PJ.compile_spec(PJ.ProjectSpec(pads=[PJ.PadSpec(group="C", pad=".", slot=600, **kw)]), base, {600: 93750})

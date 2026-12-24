@@ -13,9 +13,7 @@ from ko_bridge import server as srv
 from ko_bridge.ep133 import DELETE_ACK, EP133
 from ko_bridge.project import STEP_TICKS, NoteEvent, PatternSpec, ProjectSpec, SceneSpec
 
-from .conftest import needs_device
-
-pytestmark = needs_device
+pytestmark = pytest.mark.device
 
 # Factory "sitar one shot" (docs/library-catalog.md): 3.3 s stereo with a bright attack and a long decay, so the grid chops
 # start with high-band transients, the loudest and quietest grid slices sit ~36 dB apart (the choke check) and the pickup

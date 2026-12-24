@@ -7,9 +7,7 @@ from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133
 from ko_bridge.project import Lane, LanePoint, NoteEvent, PadSpec, PatternSpec, ProjectSpec, SceneSpec
 
-from .conftest import needs_device
-
-pytestmark = needs_device
+pytestmark = pytest.mark.device
 
 # The spike's test pattern: the two test tones on C "." and "0", ten hits over four bars, a low-pass lane closing for bar 2.
 TEST_TONES = {".": 600, "0": 601}

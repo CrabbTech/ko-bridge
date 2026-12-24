@@ -2,13 +2,12 @@
 import numpy as np
 import pytest
 import soundfile as sf
+from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import server as srv
 from ko_bridge.ep133 import DELETE_ACK
 
-from .conftest import needs_device
-
-pytestmark = needs_device
+pytestmark = pytest.mark.device
 
 
 def test_list_and_describe_sounds():
@@ -29,12 +28,15 @@ def test_upload_verify_and_delete(tmp_path):
     wav = tmp_path / "blip.wav"
     sf.write(wav, x, sr, subtype="PCM_16")
     r = srv.upload_sound(str(wav), name="ko test blip", samplerate=46875, wait=True)
-    assert r["identical"] is True and r["slot"] >= 602 and r["frames"] == round(0.4 * 46875)
-    assert r["source"]["source_samplerate"] == 44100 and r["upload_kbps"] > 10
-    info = srv.describe_sound(r["slot"])
-    assert info["name"] == "ko test blip" and info["frames"] == r["frames"]
-    with pytest.raises(Exception):
-        srv.delete_sound(r["slot"], acknowledge="please")
-    d = srv.delete_sound(r["slot"], acknowledge=DELETE_ACK.format(slot=r["slot"]))
+    try:
+        assert r["identical"] is True and r["slot"] >= 602 and r["frames"] == round(0.4 * 46875)
+        assert r["source"]["source_samplerate"] == 44100 and r["upload_kbps"] > 10
+        info = srv.describe_sound(r["slot"])
+        assert info["name"] == "ko test blip" and info["frames"] == r["frames"]
+        with pytest.raises(ToolError, match="deleting is destructive"):
+            srv.delete_sound(r["slot"], acknowledge="please")
+        assert srv.describe_sound(r["slot"])["frames"] == r["frames"], "still there after the refusal"
+    finally:
+        d = srv.delete_sound(r["slot"], acknowledge=DELETE_ACK.format(slot=r["slot"]))
     assert d["deleted"] is True
     assert r["slot"] in srv.list_sounds(refresh=True)["free_slots_600_plus"]
