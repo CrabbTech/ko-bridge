@@ -271,8 +271,8 @@ def get_status() -> dict[str, Any]:
     secrets = C.load_secrets()
     out["gemini"] = {"api_key": "set" if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "missing",
                      "secrets_file": secrets.get("file"), "lyria_model": GP.LYRIA_MODEL, "embedding_model": EMB.MODEL,
-                     "note": "generate_lyria_chop_group, the Gemini paths of compile_beat_with_gemini / critique_take and the semantic sound tools "
-                             "(search_sounds semantic=True, find_similar_sounds, vibe_distance) need the key; compile and critique fall back to labelled no-model paths without it"}
+                     "note": "generate_lyria_chop_group, the Gemini path of critique_take and the semantic sound tools "
+                             "(search_sounds semantic=True, find_similar_sounds, vibe_distance) need the key; critique_take falls back to a labelled no-model path without it"}
     try:
         idx = EMB.index_status()
         out["embedding_index"] = {k: idx.get(k) for k in ("exists", "items", "built", "stale", "missing", "changed", "action") if idx.get(k) is not None}
@@ -1176,40 +1176,6 @@ def generate_lyria_chop_group(
         wait=wait,
     )
     return {"stem": stem, "chop": chop}
-
-
-@mcp.tool(annotations=RW)
-def compile_beat_with_gemini(
-    prompt: str,
-    bpm: Bpm = 68.0,
-    bars: Bars = 4,
-    chop_group: Group = "C",
-    project: Project | None = None,
-    write_to_device: bool = False,
-    use_gemini: bool = True,
-    wait: bool | None = None,
-) -> dict[str, Any]:
-    """Compile a beat description into an EP-133 `ProjectSpec`: `gemini-3.1-pro-preview` returns the plan as structured
-    JSON (a failed request is reported, not papered over); without GEMINI_API_KEY, or with `use_gemini=False`, a
-    deterministic heuristic plan is used and `model` says so ("heuristic-chop-screw-compiler", no model involved).
-    Either way the plan gets 4-tick MIDI clock alignment, MPC swing, a lazy snare pocket, DJ Screw 1/32nd double-up
-    stutters, reversed pickup chops on pad `enter` and slew-compensated fader lanes. Set `write_to_device=True` and pass
-    `project` to write it to the EP-133."""
-    plan, model_used = GP.compile_beat_with_gemini(prompt=prompt, bpm=float(bpm), bars=int(bars), use_gemini=use_gemini)
-    spec, clock_auto = GP.plan_to_project_spec(plan, chop_group=chop_group)
-    write_res = None
-    if write_to_device:
-        if project is None:
-            raise ValueError("pass a project slot (1-9) when write_to_device=True")
-        write_res = _write(project, spec, "gemini-beat", True, wait)
-    return {
-        "model": model_used,
-        "note": None if model_used == GP.GEMINI_PRO_MODEL else GP.no_model_note(use_gemini),
-        "plan": plan.model_dump(),
-        "project_spec": spec.model_dump(),
-        "clock_automation_pulses": len(clock_auto),
-        "project_write": write_res,
-    }
 
 
 @mcp.tool(annotations=RO)

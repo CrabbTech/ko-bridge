@@ -1,5 +1,5 @@
 """The producer layer's surface without the device or the cloud: the secrets loader's rules, the Lyria response parsing
-against an Interaction built from a real WAV, the labelled no-model paths, the request schemas google-genai accepts, the
+against an Interaction built from a real WAV, the critique's labelled no-model path, the request schemas google-genai accepts, the
 trim default of a pad, and what a client sees when Lyria is unavailable. Nothing here spends money or touches the EP-133."""
 import base64
 import io
@@ -73,11 +73,9 @@ def test_lyria_audio_block_and_trim():
         GP._audio_bytes(I.AudioContent.model_validate({"type": "audio", "mime_type": "audio/wav"}))
 
 
-def test_without_a_key_lyria_raises_and_the_other_paths_say_no_model(no_key, tmp_path):
+def test_without_a_key_lyria_raises_and_the_critique_says_no_model(no_key, tmp_path):
     with pytest.raises(GP.GeminiUnavailable, match="GEMINI_API_KEY"):
         GP.generate_lyria_stem("soul loop", bpm=90, bars=2)
-    plan, model = GP.compile_beat_with_gemini("Houston screw", bpm=68, bars=2)
-    assert model == GP.HEURISTIC_COMPILER and plan.bars == 2 and plan.drums
     wav, sr = _wav_bytes()
     take = tmp_path / "take.wav"
     take.write_bytes(wav)
@@ -94,14 +92,12 @@ def test_error_text_never_carries_the_key(monkeypatch):
     assert GP._scrub("explicit-key-value in a message", api_key="explicit-key-value") == "<GEMINI_API_KEY> in a message"
 
 
-def test_request_schemas_are_accepted_by_the_sdk():
+def test_the_critique_schema_is_accepted_by_the_sdk():
     """generate_content converts the Pydantic schema before any request; lt=64 (exclusiveMaximum) once failed here."""
     from google.genai import _transformers as T
     client = genai.Client(api_key="offline-schema-check")
-    for model in (GP.GeminiBeatPlan, GP.GeminiAudioCritique):
-        schema = T.t_schema(client._api_client, model)
-        assert schema.properties
-    assert "exclusiveMaximum" not in json.dumps(GP.GeminiBeatPlan.model_json_schema())
+    assert T.t_schema(client._api_client, GP.GeminiAudioCritique).properties
+    assert "exclusiveMaximum" not in json.dumps(GP.GeminiAudioCritique.model_json_schema())
 
 
 def test_lyria_tool_reports_the_missing_key_over_mcp(no_key):
@@ -109,13 +105,9 @@ def test_lyria_tool_reports_the_missing_key_over_mcp(no_key):
         async with Client(srv._server) as c:
             tools = {t.name: t for t in (await c.list_tools()).tools}
             assert tools["generate_lyria_chop_group"].annotations.read_only_hint is False
-            assert "use_gemini" in tools["compile_beat_with_gemini"].input_schema["properties"]
             assert "use_gemini" in tools["critique_take"].input_schema["properties"]
             r = await c.call_tool("generate_lyria_chop_group", {"prompt": "soul loop", "bpm": 90, "bars": 2, "upload": False})
             assert r.is_error and "GEMINI_API_KEY" in r.content[0].text and "synth" not in r.content[0].text.lower()
-            r = await c.call_tool("compile_beat_with_gemini", {"prompt": "Houston screw", "bpm": 68, "bars": 2})
-            data = r.structured_content if r.structured_content is not None else json.loads(r.content[0].text)
-            assert data["model"] == GP.HEURISTIC_COMPILER and data["note"] == GP.NO_KEY_NOTE
     anyio.run(go)
 
 

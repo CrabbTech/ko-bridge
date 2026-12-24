@@ -139,15 +139,11 @@ WRITES = {
     "assign_pads": lambda p: srv.assign_pads(p, [PAD], wait=True),
     "write_pattern": lambda p: srv.write_pattern(p, PATTERN, wait=True),
     "chop_sample": _chop,
-    "compile_beat_with_gemini": lambda p: srv.compile_beat_with_gemini("dusty loop", bpm=90, bars=1, project=p, write_to_device=True, use_gemini=False,
-                                                                       wait=True),
 }
 
 
 @pytest.mark.parametrize("tool", WRITES)
 def test_every_project_write_saves_the_previous_archive_first(virtual_device, isolated, tool):
-    for slot in range(602, 640):                         # whatever slots a compiled beat puts on its pads
-        virtual_device.put_sound(slot, virtual_device.sounds[600].pcm, "filler")
     previous = virtual_device.projects[1]
     at_write = []
     virtual_device.before("write_project_archive", lambda op: at_write.append((op.args["project"], _saved(isolated))))

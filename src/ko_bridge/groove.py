@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from .project import BAR_TICKS, FaderParameter, Lane, LanePoint, NoteEvent, PadLabel, STEP_TICKS
+from .project import BAR_TICKS, LanePoint, NoteEvent, PadLabel, STEP_TICKS
 
 CLOCK_TICKS = 4  # 1 external 24-PPQN MIDI clock pulse = 4 internal 96-PPQN ticks
 
@@ -189,29 +189,6 @@ def make_screw_double_up(
     return out
 
 
-def strum_chord(
-    pad: PadLabel,
-    step: float,
-    notes: list[str],
-    duration_steps: float = 7.5,
-    velocity: int = 92,
-    strum_clocks: int = 0,
-) -> list[NoteEvent]:
-    """Place a polyphonic chord on `pad` without 1-tick MIDI clock interpolation jitter.
-
-    By default `strum_clocks=0` places all chord tones on the exact same tick (cleanest attack on EP-133).
-    Setting `strum_clocks=1` separates chord tones by `4` ticks (1 full 24-PPQN MIDI clock pulse).
-    """
-    base_tick = snap_tick_to_clock(int(round(step * STEP_TICKS)))
-    dur_ticks = max(8, int(round(duration_steps * STEP_TICKS)))
-    out: list[NoteEvent] = []
-    for i, n in enumerate(notes):
-        t = base_tick + i * max(0, int(strum_clocks)) * CLOCK_TICKS
-        vel = max(40, min(127, velocity - i * 3))
-        out.append(NoteEvent(pad=pad, tick=t, concert=n, velocity=vel, duration=dur_ticks))
-    return out
-
-
 def compensate_fader_slew(
     points: list[LanePoint],
     bars: int = 4,
@@ -258,21 +235,3 @@ def compensate_fader_slew(
                 t = max(prev_t + CLOCK_TICKS, t - lead_ticks)
         compensated.append(LanePoint(tick=t, value=round(v, 4)))
     return compensated
-
-
-def make_filter_swell_lane(
-    bars: int = 4,
-    parameter: FaderParameter = "lowpass",
-    low_val: float = 0.38,
-    high_val: float = 0.95,
-    peak_bar: int = 3,
-    bpm: float | None = None,
-) -> Lane:
-    """Create a musical phrase-level filter or level swell lane that respects the EP-133's fader slew (lead in ms when `bpm` is given)."""
-    raw = [
-        LanePoint(step=0.0, value=low_val),
-        LanePoint(step=max(2.0, (peak_bar - 1) * 16.0), value=round((low_val + high_val) * 0.5, 3)),
-        LanePoint(step=max(4.0, peak_bar * 16.0 - 4.0), value=high_val),
-        LanePoint(step=bars * 16.0 - 2.0, value=low_val),
-    ]
-    return Lane(parameter=parameter, points=compensate_fader_slew(raw, bars=bars, bpm=bpm))

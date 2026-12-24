@@ -29,10 +29,10 @@ TOOLS = {
     "adds": {"upload_sounds", "load_sound", "backup_device", "import_sounds", "extract_sounds", "audition_sound", "play_notes", "record_audio", "cancel_job"},
     "sets": {"set_config", "select_project", "tag_sound"},
     "replaces": {"delete_sound", "write_project", "assign_pads", "write_pattern", "restore_checkpoint", "forget_sound"},
-    # upload_sound and chop_sample replace an occupied slot when acknowledged; chop_sample, generate_lyria_chop_group and
-    # compile_beat_with_gemini write into a project; play_pattern and render_song rewrite scenes and put them back;
+    # upload_sound and chop_sample replace an occupied slot when acknowledged; chop_sample and
+    # generate_lyria_chop_group write into a project; play_pattern and render_song rewrite scenes and put them back;
     # sync_library and rebuild_library drop or renew library records
-    "unsettled": {"upload_sound", "chop_sample", "generate_lyria_chop_group", "compile_beat_with_gemini", "play_pattern", "render_song",
+    "unsettled": {"upload_sound", "chop_sample", "generate_lyria_chop_group", "play_pattern", "render_song",
                   "sync_library", "rebuild_library"},
 }
 
