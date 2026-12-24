@@ -420,9 +420,73 @@ def _alike(a: dict[str, Any], b: dict[str, Any], m: np.ndarray, sr: int) -> bool
     return pa is None or pb is None or abs(pa - pb) < 0.5
 
 
-def _event_spans(m: np.ndarray, sr: int, limit_s: float) -> list[tuple[int, int]]:
-    """(start, end) of sounds that follow one another without silence: from each full-band onset, at least 250 ms apart,
-    to the next one, to where the level has fallen 36 dB from the event's peak, or to limit_s; under 0.25 s is dropped.
+def _stroke_onsets(m: np.ndarray, sr: int) -> list[int]:
+    """The samples where a stroke starts: sharp rises of the level or of what lies above 1500 Hz, in 5 ms frames, more
+    than 60 ms apart. A 5 ms frame is shorter than one cycle of a low drum, so its level also rises and falls inside the
+    drum's own waveform. Where most of the energy is under 150 Hz a rise therefore counts only if the 25 ms after it, long
+    enough for a whole cycle, hold at least twice the energy of the 25 ms before it, and the stroke starts at the frame
+    of those 25 ms where the two differ most."""
+    from . import analysis as an
+
+    win, cycle = int(sr * 0.005), int(sr * 0.025)
+    hp = an.transients(m, sr, cutoff_hz=1500.0)
+    total, above_1500, above_150 = (np.concatenate([[0.0], np.cumsum(y * y)]) for y in (m, hp, an.transients(m, sr, cutoff_hz=150.0)))
+
+    def energy(running: np.ndarray, a: int, b: int) -> float:
+        return float(running[min(b, len(m))] - running[min(max(0, a), len(m))])
+
+    def placed(o: int, running: np.ndarray) -> int | None:
+        if energy(above_150, o, o + cycle) >= 0.5 * energy(total, o, o + cycle):
+            return o
+        rise = [energy(running, t, t + cycle) / (energy(running, t - cycle, t) + 1e-9) for t in range(o, o + cycle, win)]
+        return o + int(np.argmax(rise)) * win if rise[0] >= 2.0 else None
+
+    found: set[int] = set()
+    for y, running, rise_db, lookback_ms, refractory, floor_db in ((m, total, 8.0, 50.0, 12 * win, -45.0), (hp, above_1500, 9.0, 40.0, 10 * win, -50.0)):
+        last = -refractory
+        for o in an.all_onsets(y, sr, rise_db=rise_db, lookback_ms=lookback_ms, refractory_ms=5.0, floor_db=floor_db, win_ms=5.0):
+            start = placed(o, running) if o - last >= refractory else None
+            if start is not None:
+                found.add(start)
+                last = start
+    onsets = sorted(found)
+    return [o for i, o in enumerate(onsets) if i == 0 or o - onsets[i - 1] > int(0.06 * sr)]
+
+
+def _hit_spans(m: np.ndarray, sr: int, limit_s: float) -> list[tuple[int, int, str, int]]:
+    """(start, end, what ended it, room) of transient one-shots: from 2 ms before each onset to the next one, to where the
+    level has fallen 36 dB from the stroke's peak, or to limit_s; under 30 ms is dropped. What ended it is "next_onset",
+    "decay", "limit" or "piece_end"; the room is the time from the onset to the next one, or to the end of the piece."""
+    from . import analysis as an
+
+    onsets = _stroke_onsets(m, sr)
+    win, lev = an.frame_levels_db(m, sr, 5.0)
+    spans = []
+    for i, o in enumerate(onsets):
+        nxt = onsets[i + 1] if i + 1 < len(onsets) else len(m)
+        end, ended_by = _first_end(o, nxt, len(m), int(limit_s * sr))
+        seg_lev = lev[o // win: end // win]
+        if len(seg_lev):
+            top = int(np.argmax(seg_lev))        # the onset's own frame can still be near silence: the fall counts from the peak
+            below = np.nonzero(seg_lev[top:] < seg_lev[top] - 36.0)[0]
+            if len(below):
+                end, ended_by = min(end, o + (top + int(below[0]) + 1) * win), "decay"
+        a = max(0, o - int(0.002 * sr))
+        if end - a >= int(0.03 * sr):
+            spans.append((a, end, ended_by, nxt - o))
+    return spans
+
+
+def _first_end(start: int, nxt: int, length: int, limit: int) -> tuple[int, str]:
+    """Where a sound that has not decayed is cut, and why: at the limit, at the next onset, or at the end of the piece."""
+    if start + limit < nxt:
+        return start + limit, "limit"
+    return nxt, "next_onset" if nxt < length else "piece_end"
+
+
+def _event_spans(m: np.ndarray, sr: int, limit_s: float) -> list[tuple[int, int, str, int]]:
+    """(start, end, what ended it, room), the last two as in _hit_spans, of sounds that follow one another without
+    silence: from each full-band onset, at least 250 ms apart, to the next one, to where the level has fallen 36 dB from the event's peak, or to limit_s; under 0.25 s is dropped.
     The onsets are looked for in 50 ms frames, because notes ringing together beat against each other at 10 to 30 Hz and
     shorter frames take every beat for an onset; each is then placed on the 10 ms step near it where the 50 ms after it
     stand out most from the 50 ms before it. A strike that
@@ -444,15 +508,16 @@ def _event_spans(m: np.ndarray, sr: int, limit_s: float) -> list[tuple[int, int]
     starts = sorted(set(starts))
     spans = []
     for i, a in enumerate(starts):
-        end = min(starts[i + 1] if i + 1 < len(starts) else len(m), a + int(limit_s * sr))
+        nxt = starts[i + 1] if i + 1 < len(starts) else len(m)
+        end, ended_by = _first_end(a, nxt, len(m), int(limit_s * sr))
         seg = lev[a // win: max(a // win + 1, end // win)]
         if len(seg):
             top = int(np.argmax(seg))
             fallen = np.nonzero(seg[top:] < seg[top] - 36.0)[0]
             if len(fallen):
-                end = min(end, a + (top + int(fallen[0]) + 1) * win)
+                end, ended_by = min(end, a + (top + int(fallen[0]) + 1) * win), "decay"
         if end - a >= int(0.25 * sr):
-            spans.append((a, end))
+            spans.append((a, end, ended_by, nxt - a))
     return spans
 
 
@@ -477,6 +542,48 @@ def _most_different_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out.append(far)
         left.remove(far)
     return out
+
+
+def _whole_then_varied(rows: list[dict[str, Any]], m: np.ndarray, sr: int, count: int, alike_kept: int | None) -> tuple[list[dict[str, Any]], int]:
+    """Up to `count` hits or events worth keeping, and how many were left out because `alike_kept` like them were taken
+    (None: no such cap). Those that ended on their own (by decay or at the length limit) come first, then the 2 * count
+    with the most room among those cut off by the next onset or the end of the piece, then the rest. Within each group
+    the next one is always the farthest from all taken so far in length, brightness, pitch and, counted twice, place in
+    the piece; the very first is the one with the most room."""
+    if not rows:
+        return [], 0
+
+    def scaled(values: list[float]) -> np.ndarray:
+        """Divided by the spread of the middle 90%, or by a factor of two when they differ by less."""
+        logs = np.log(values)
+        return logs / max(math.log(2.0), float(np.percentile(logs, 95) - np.percentile(logs, 5)))
+
+    points = np.stack([scaled([r["seconds"] for r in rows]), scaled([r["centroid_hz"] + 50.0 for r in rows]),
+                       np.array([2.0 * r["start"] / len(m) for r in rows])], axis=1)
+    midi = [_cut_pitch(r, m, sr) for r in rows]
+    pitched = np.array([p is not None for p in midi])
+    octaves = np.array([p or 0.0 for p in midi]) / 12.0
+
+    def distances(i: int) -> np.ndarray:
+        """From row i to every row. An octave or more of pitch counts as 1, pitched against unpitched as a half."""
+        by_pitch = np.where(pitched & pitched[i], np.minimum(1.0, np.abs(octaves - octaves[i])), np.where(pitched != pitched[i], 0.5, 0.0))
+        return np.sqrt(((points - points[i]) ** 2).sum(axis=1) + by_pitch ** 2)
+
+    by_room = sorted(range(len(rows)), key=lambda i: (-rows[i]["room_s"], -rows[i]["peak_db"]))
+    whole = [i for i in by_room if rows[i]["ended_by"] in ("decay", "limit")]
+    cut_off = [i for i in by_room if rows[i]["ended_by"] not in ("decay", "limit")]
+    nearest = np.full(len(rows), np.inf)
+    kept: list[dict[str, Any]] = []
+    left_out = 0
+    for group in (whole, cut_off[: 2 * count], cut_off[2 * count:]):
+        while group and len(kept) < count:
+            i = group.pop(int(np.argmax(nearest[group])))
+            if alike_kept is not None and sum(_alike(rows[i], k, m, sr) for k in kept) >= alike_kept:
+                left_out += 1
+                continue
+            kept.append(rows[i])
+            nearest = np.minimum(nearest, distances(i))
+    return kept, left_out
 
 
 # ----------------------------------------------------------------------------- the index
@@ -630,13 +737,19 @@ class Library:
         8 s), "events" sounds that follow one another without silence, such as struck chords that ring (from each onset to
         the next one or to where the level has fallen 36 dB, 0.25 s to max_seconds, default 6 s), "windows" stretches of
         continuous material (max_seconds long, default 4 s, never overlapping, chosen to differ most in level and
-        brightness). Candidates are ranked by level, up to max_sounds. Of hits, notes and phrases that are alike (length and
-        brightness within 15%, and not confidently pitched half a semitone or more apart) only the `alike_kept` loudest
-        are kept, and `left_out_alike` counts the others met on the way; events and windows are all kept. A centroid band
+        brightness). Up to max_sounds are kept, in the order of the piece. Hits and events are chosen for wholeness first
+        (one that decayed on its own before one cut off by the next onset, and of those the ones with the most room) and
+        then to span the lengths, brightnesses, pitches and places the piece holds; those more than 30 dB under its
+        loudest are dropped. Notes and phrases are ranked by level. Of hits, notes and phrases that are alike (length and
+        brightness within 15%, and not confidently pitched half a semitone or more apart) only the first `alike_kept`
+        are kept, and `left_out_alike` counts the others met on the way; events and windows may be alike. A centroid band
         (Hz, measured on the first 100 ms, for windows on all of it) keeps only hits of a certain brightness, so shouts can be told from thumps.
         Each cut gets 2 ms fades (10 ms at the end of events and windows, which still sound there), peak normalisation and a name "<prefix> <mode><n>" (prefix defaults to the file's
         stem), or "<name_base> <n>" when name_base is given. `description`, `category` and `label_source` go onto every
-        record as in import_audio. The piece itself is not indexed. Returns the records and what was found."""
+        record as in import_audio. The piece itself is not indexed. Returns the records and what was found; for hits and
+        events each of the `cuts` says what ended it (`ended_by`: "decay", "next_onset", "limit" or "piece_end") and the
+        seconds from its onset to the next one (`room_s`, for the last one to the end of the piece), and
+        `ended_by_next_onset` and `kept_ended_by_next_onset` count the candidates and the kept ones cut off that way."""
         import soundfile as sf
 
         from . import analysis as an
@@ -647,26 +760,10 @@ class Library:
         limit_s = max_seconds or {"hits": 2.0, "notes": 4.0, "phrases": 8.0, "events": 6.0, "windows": 4.0}[mode]
         label = prefix or os.path.splitext(os.path.basename(path))[0][:12]
         cands: list[tuple[int, int]] = []
-        if mode == "hits":
-            hp = an.transients(m, sr, cutoff_hz=1500.0)
-            onsets = sorted(set(an.all_onsets(m, sr, rise_db=8.0, lookback_ms=50.0, refractory_ms=60.0, floor_db=-45.0, win_ms=5.0)
-                                + an.all_onsets(hp, sr, rise_db=9.0, lookback_ms=40.0, refractory_ms=50.0, floor_db=-50.0, win_ms=5.0)))
-            onsets = [o for i, o in enumerate(onsets) if i == 0 or o - onsets[i - 1] > int(0.06 * sr)]
-            win, lev = an.frame_levels_db(m, sr, 5.0)
-            for i, o in enumerate(onsets):
-                nxt = onsets[i + 1] if i + 1 < len(onsets) else len(m)
-                end = min(nxt, o + int(limit_s * sr), len(m))
-                seg_lev = lev[o // win: end // win]
-                if len(seg_lev):
-                    top = int(np.argmax(seg_lev))        # the onset's own frame can still be near silence: the fall counts from the peak
-                    below = np.nonzero(seg_lev[top:] < seg_lev[top] - 36.0)[0]
-                    if len(below):
-                        end = min(end, o + (top + int(below[0]) + 1) * win)
-                a = max(0, o - int(0.002 * sr))
-                if end - a >= int(0.03 * sr):
-                    cands.append((a, end))
-        elif mode == "events":
-            cands = _event_spans(m, int(sr), limit_s)
+        ends: list[tuple[str, int]] = []         # when the mode has onsets, for each candidate: what ended the cut and the room after its onset
+        if mode in ("hits", "events"):
+            spans = (_hit_spans if mode == "hits" else _event_spans)(m, int(sr), limit_s)
+            cands, ends = [s[:2] for s in spans], [s[2:] for s in spans]
         elif mode == "windows":
             cands = _window_spans(len(m), int(sr), limit_s)
         else:
@@ -691,22 +788,28 @@ class Library:
             spec = np.abs(np.fft.rfft(head * np.hanning(len(head)))) ** 2
             cen = float((np.fft.rfftfreq(len(head), 1 / sr) * spec).sum() / (spec.sum() + 1e-18))
             scored.append({"start": a, "end": b, "peak_db": an.peak_db(seg), "rms_db": an.rms_db(seg), "seconds": (b - a) / sr, "centroid_hz": cen})
-        scored.sort(key=lambda c: -(c["peak_db"] if mode == "hits" else c["rms_db"] + 2.0 * math.log10(c["seconds"] + 0.1)))
+        for c, (ended_by, room) in zip(scored, ends):
+            c.update(ended_by=ended_by, room_s=room / sr)
+        scored.sort(key=lambda c: -(c["rms_db"] + 2.0 * math.log10(c["seconds"] + 0.1)))
         if mode == "windows":
             scored = _most_different_first([c for c in scored if c["rms_db"] > -50.0])
-        kept: list[dict[str, Any]] = []
-        left_out = 0
-        for c in scored:
-            if c["peak_db"] < -30.0 and mode != "windows":
-                continue
-            if (centroid_min_hz is not None and c["centroid_hz"] < centroid_min_hz) or (centroid_max_hz is not None and c["centroid_hz"] > centroid_max_hz):
-                continue
-            if mode not in ("events", "windows") and sum(_alike(c, k, m, int(sr)) for k in kept) >= alike_kept:
-                left_out += 1
-                continue
-            kept.append(c)
-            if len(kept) >= max_sounds:
-                break
+        if mode in ("hits", "events"):
+            floor = max((c["peak_db"] for c in scored), default=0.0) - 30.0       # against the piece's own loudest sound
+        else:
+            floor = -math.inf if mode == "windows" else -30.0
+        usable = [c for c in scored if c["peak_db"] >= floor and (centroid_min_hz is None or c["centroid_hz"] >= centroid_min_hz)
+                  and (centroid_max_hz is None or c["centroid_hz"] <= centroid_max_hz)]
+        if mode in ("hits", "events"):
+            kept, left_out = _whole_then_varied(usable, m, int(sr), max_sounds, alike_kept if mode == "hits" else None)
+        else:
+            kept, left_out = [], 0
+            for c in usable:
+                if mode != "windows" and sum(_alike(c, k, m, int(sr)) for k in kept) >= alike_kept:
+                    left_out += 1
+                    continue
+                kept.append(c)
+                if len(kept) >= max_sounds:
+                    break
         kept.sort(key=lambda c: c["start"])
         f = max(1, int(sr * 0.002))
         ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
@@ -724,8 +827,12 @@ class Library:
                                     tags=list(tags or []) + ["extracted"], save=False, description=description, category=category, label_source=label_source)
             records.append(rec)
         self.save()
-        return {"source": path, "mode": mode, "candidates": len(scored), "kept": len(records), "left_out_alike": left_out, "records": records,
-                "cuts": [{"start_s": round(c["start"] / sr, 3), "seconds": round(c["seconds"], 3), "peak_dbfs": round(c["peak_db"], 1), "centroid_hz": round(c["centroid_hz"])} for c in kept]}
+        cuts = [{"start_s": round(c["start"] / sr, 3), "seconds": round(c["seconds"], 3), "peak_dbfs": round(c["peak_db"], 1), "centroid_hz": round(c["centroid_hz"]),
+                 **({"ended_by": c["ended_by"], "room_s": round(c["room_s"], 3)} if "room_s" in c else {})} for c in kept]
+        found = {"source": path, "mode": mode, "candidates": len(scored), "kept": len(records), "left_out_alike": left_out, "records": records, "cuts": cuts}
+        if mode in ("hits", "events"):
+            found["ended_by_next_onset"], found["kept_ended_by_next_onset"] = (sum(c["ended_by"] == "next_onset" for c in some) for some in (scored, kept))
+        return found
 
     def note_upload(self, slot: int, pcm: bytes, samplerate: int, channels: int, name: str, source_path: str | None,
                     source_record: dict[str, Any] | None = None) -> dict[str, Any]:

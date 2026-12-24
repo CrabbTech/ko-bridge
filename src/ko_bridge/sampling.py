@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import threading
 import unicodedata
+from collections import Counter
 from typing import Any, Literal, get_args
 from uuid import uuid4
 
@@ -70,7 +71,8 @@ From an idea to a pad:
 2. generate_sounds(brief="...", kind="notes", name="felt"): describe the source, how it is played, the room and the
    recording, not a song. bpm, key and seconds are requests. vocals=True lets it sing. verbatim=True sends your text alone.
 3. It runs as a job of about 30 s: job_status(job_id) until it is done.
-4. Read `measured` and `asked_vs_measured`, then the `sounds`: length, pitch, level, where each one starts in the piece.
+4. Read `measured` and `asked_vs_measured`, then the `sounds`: length, pitch, where each one starts in the piece, its level
+   when the levels differ, and `room_s`, the seconds until the next onset: a sound as long as its room was cut off by it.
 5. describe_library_sound(id) for the measurements of one cut, find_similar_sounds(id) for its neighbours. forget_sound(id)
    drops a bad cut; extract_sounds(piece path, mode=...) cuts the same piece another way without paying again.
 6. load_sound(id) puts one in a free slot of the device; assign_pads(project, pads) places that slot on a pad.
@@ -86,6 +88,8 @@ it. Leave out names of artists, songs and well-known breaks. According to Google
 What to believe. The model's description of its piece (`model_description_claim`) is a claim: it has said "a second of
 silence after each chord" about chords that ran into each other. The measurements are the evidence, and
 asked_vs_measured says where they contradict the request. Length is the model's choice: 38 to 89 s came back.
+The key is not judged there, because `key_estimate_rough` has been wrong on pieces with a clear key: `pitches_of_cuts`, which
+counts the pitch classes of the confidently pitched cuts of notes and phrases, is better evidence.
 Neither knows whether a sound is good. The human's ears outrank both: play it to them and ask."""
 
 
@@ -122,19 +126,6 @@ def _name_base(text: str, fallback: str) -> str:
     return out
 
 
-_KEY = re.compile(r"\s*([A-Ga-g])(#|b|♯|♭|[ -](?i:sharp|flat))?\s*(m(?!\w)|(?i:minor|min|major|maj)(?!\w))?(?![\w#])")
-
-
-def _parse_key(key: str | None) -> tuple[int, str | None] | None:
-    """(pitch class, "major" / "minor" / None) of a key written as "E minor", "Bbm" or "F# major"; None when it cannot be read."""
-    m = _KEY.match(key or "")
-    if not m:
-        return None
-    accidental, word = (m.group(2) or "").strip(" -").lower(), (m.group(3) or "").lower()
-    shift = 0 if not accidental else 1 if accidental in ("#", "♯", "sharp") else -1
-    return (loops.PITCH_CLASSES.index(m.group(1).upper()) + shift) % 12, None if not word else "major" if word.startswith("maj") else "minor"
-
-
 def _measure(x: np.ndarray, sr: int, kind: str, bpm: float | None) -> dict[str, Any]:
     m = an.mono(x)
     seconds = len(m) / sr
@@ -149,15 +140,15 @@ def _measure(x: np.ndarray, sr: int, kind: str, bpm: float | None) -> dict[str, 
         out.update(tempo_bpm=tempo["bpm"] if steady else None, tempo_confidence=tempo["confidence"])
     if kind != "hits":
         k = loops.estimate_key(x, sr)
-        out.update(key=f"{k['tonic']} {k['mode']}" if k["tonic"] else None, key_correlation=k["correlation"], key_runner_up=k["runner_up"])
+        out.update(key_estimate_rough=f"{k['tonic']} {k['mode']}" if k["tonic"] else None, key_correlation=k["correlation"], key_runner_up=k["runner_up"])
         if "note" in k:
             out["key_note"] = k["note"]
     return out
 
 
-def _contradictions(measured: dict[str, Any], kind: str, candidates: int, bpm: float | None, key: str | None, seconds: float | None,
-                    verbatim: bool) -> list[str]:
-    """Where the measurements contradict the request. A verbatim prompt never asked for what the kind's sentence asks."""
+def _contradictions(measured: dict[str, Any], kind: str, candidates: int, bpm: float | None, seconds: float | None, verbatim: bool) -> list[str]:
+    """Where the measurements contradict the request. A verbatim prompt never asked for what the kind's sentence asks.
+    The key is left out: its estimate is too often wrong to contradict anyone."""
     out = []
     gaps, quiet = measured["silence_gaps"], measured["share_under_minus_40_dbfs"] or 0.0
     if not verbatim:
@@ -174,25 +165,25 @@ def _contradictions(measured: dict[str, Any], kind: str, candidates: int, bpm: f
             out.append(f"{bpm:g} BPM was asked for, but no steady tempo was found.")
         elif abs(found - bpm) / bpm > TEMPO_TOLERANCE:
             out.append(f"{bpm:g} BPM was asked for, but the piece measures {found:g} BPM.")
-    asked = _parse_key(key)
-    if asked and measured.get("key"):
-        tonic, mode = measured["key"].split()
-        pc = loops.PITCH_CLASSES.index(tonic)
-        if pc != asked[0] or asked[1] not in (None, mode):
-            relative = asked[1] is not None and mode != asked[1] and pc == (asked[0] + (3 if asked[1] == "minor" else -3)) % 12
-            second = _parse_key(measured["key_runner_up"]) if measured.get("key_runner_up") else None
-            out.append(f"{key} was asked for, but the piece measures {measured['key']} (correlation {measured['key_correlation']})"
-                       + (", the relative key, which has the same notes." if relative else
-                          ", with the asked key as the second best match." if second and second[0] == asked[0] and asked[1] in (None, second[1]) else "."))
     if seconds and measured["seconds"] < seconds * 2 / 3:
         out.append(f"About {seconds:g} seconds were asked for, but the piece lasts {measured['seconds']:g}.")
     return out
 
 
-def _sound_row(rec: dict[str, Any], cut: dict[str, Any]) -> dict[str, Any]:
+def _pitch_class(rec: dict[str, Any]) -> str | None:
+    """The pitch class of a cut that is confidently pitched."""
     f = rec["features"]
-    row = {"id": rec["id"], "name": rec["name"], "seconds": round(f["seconds"], 2), "start_s": round(cut["start_s"], 2), "peak_dbfs_in_piece": cut["peak_dbfs"]}
-    if f.get("midi_note") is not None and f.get("pitch_confidence", 0) > MIN_PITCH_CONFIDENCE:
+    return f["pitch_class"] if f.get("midi_note") is not None and f.get("pitch_confidence", 0) > MIN_PITCH_CONFIDENCE else None
+
+
+def _sound_row(rec: dict[str, Any], cut: dict[str, Any], with_level: bool) -> dict[str, Any]:
+    f = rec["features"]
+    row = {"id": rec["id"], "name": rec["name"], "seconds": round(f["seconds"], 2), "start_s": round(cut["start_s"], 2)}
+    if "room_s" in cut:
+        row["room_s"] = round(cut["room_s"], 2)
+    if with_level:
+        row["peak_dbfs_in_piece"] = cut["peak_dbfs"]
+    if _pitch_class(rec):
         row["pitch"] = f"{f['pitch_class']}{int(round(f['midi_note'])) // 12 - 1}"
     return row
 
@@ -232,12 +223,13 @@ def generate_sounds(brief: str, kind: SoundKind, max_sounds: int = 12, name: str
     return {"piece": {"path": path, "seconds": round(len(x) / sr, 2), "samplerate": sr, "channels": int(x.shape[1])},
             "model": piece["model"], "interaction_id": piece["interaction_id"], "prompt": prompt, "cost_usd": piece["cost_usd"],
             "spend_today_usd": round(C.spend_today(), 2), "model_description_claim": piece["text"][:300], "measured": measured,
-            "asked_vs_measured": _contradictions(measured, kind, found.get("cut", {}).get("candidates", 0), bpm, key, seconds, verbatim), **found}
+            "asked_vs_measured": _contradictions(measured, kind, found.get("cut", {}).get("candidates", 0), bpm, seconds, verbatim), **found}
 
 
 def _cut(path: str, x: np.ndarray, sr: int, kind: str, brief: str, name: str | None, max_sounds: int, bpm: float | None, bars: int | None,
          piece: dict[str, Any]) -> dict[str, Any]:
-    """Measure the saved piece and cut it: `measured`, `sounds` and `next`, with `cut` (mode, candidates, kept, left_out_alike) or, for a loop, `loops`."""
+    """Measure the saved piece and cut it: `measured`, `sounds` and `next`, with `cut` (mode, candidates, kept, left_out_alike
+    and, for cuts at onsets, how many of the candidates and of the kept were ended by the next one) or, for a loop, `loops`."""
     measured = _measure(x, sr, kind, bpm)
     if kind == "loop":
         tempo = measured["tempo_bpm"] or bpm
@@ -259,8 +251,12 @@ def _cut(path: str, x: np.ndarray, sr: int, kind: str, brief: str, name: str | N
                                          category=CATEGORY[kind], label_source="brief", name_base=_name_base(name or brief, CATEGORY[kind]),
                                          alike_kept=ALIKE_KEPT.get(kind, 1),
                                          origin=f"{piece['model']}, interaction {piece['interaction_id']}, cut from {path}")
-    sounds = [_sound_row(rec, cut) for rec, cut in zip(res["records"], res["cuts"])]
+    with_level = len({cut["peak_dbfs"] for cut in res["cuts"]}) > 1        # a limited piece puts every cut at the same level
+    sounds = [_sound_row(rec, cut, with_level) for rec, cut in zip(res["records"], res["cuts"])]
+    if kind in ("notes", "phrases"):
+        measured["pitches_of_cuts"] = dict(Counter(filter(None, map(_pitch_class, res["records"]))).most_common())
     then = ("describe_library_sound and find_similar_sounds compare the cuts, load_sound puts one on the device, assign_pads places it on a pad "
             "and play_notes plays it on the instrument.") if sounds else (
             f"Nothing could be cut this way; extract_sounds(wav_path=\"{path}\", mode=...) tries another mode on the same piece without paying again.")
-    return {"measured": measured, "cut": {"mode": mode, "candidates": res["candidates"], "kept": res["kept"], "left_out_alike": res["left_out_alike"]}, "sounds": sounds, "next": then}
+    counts = ("candidates", "kept", "left_out_alike", "ended_by_next_onset", "kept_ended_by_next_onset")
+    return {"measured": measured, "cut": {"mode": mode, **{k: res[k] for k in counts if k in res}}, "sounds": sounds, "next": then}

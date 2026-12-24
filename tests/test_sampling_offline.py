@@ -261,7 +261,7 @@ def test_notes_with_silence_between_them():
 
 def test_notes_that_ring_into_each_other_are_cut_at_their_onsets():
     res = S.generate_sounds("electric piano chords", "notes", client=FakeClient(ringing()))
-    assert res["cut"] == {"mode": "events", "candidates": 8, "kept": 8, "left_out_alike": 0}
+    assert res["cut"] == {"mode": "events", "candidates": 8, "kept": 8, "left_out_alike": 0, "ended_by_next_onset": 7, "kept_ended_by_next_onset": 7}
     starts = [s["start_s"] for s in res["sounds"]]
     assert starts == pytest.approx([0.2 + 1.5 * i for i in range(8)], abs=0.02)
     assert all(s["seconds"] == pytest.approx(1.5, abs=0.03) for s in res["sounds"])
@@ -295,7 +295,7 @@ def test_hits_and_their_tempo():
     for s in res["sounds"]:
         offset = (s["start_s"] - 0.1) / beat
         assert abs(offset - round(offset)) * beat < 0.02, "every cut starts on a stroke"
-    assert res["measured"]["tempo_bpm"] == pytest.approx(90, rel=0.01) and "key" not in res["measured"]
+    assert res["measured"]["tempo_bpm"] == pytest.approx(90, rel=0.01) and not {"key_estimate_rough", "pitches_of_cuts"} & set(res["measured"])
     assert res["asked_vs_measured"] == []
 
 
@@ -307,6 +307,99 @@ def test_every_stroke_is_a_whole_hit(tmp_path):
     for i, cut in enumerate(res["cuts"]):
         audible = min(0.3, 0.03 * (1 + i % 4) * np.log(10 ** (36 / 20)))        # until the decay has fallen 36 dB
         assert cut["start_s"] <= 0.1 + i / 1.5 + 0.001 and cut["start_s"] + cut["seconds"] >= 0.1 + i / 1.5 + audible - 0.015
+
+
+def stroke(freq, seconds, tau, seed=0):
+    """A struck sound of one brightness: a sine with a little noise, faded out at its end."""
+    t = np.arange(int(seconds * SR)) / SR
+    x = np.sin(2 * np.pi * freq * t) + 0.02 * np.random.default_rng(seed).uniform(-1, 1, len(t))
+    return 0.8 * x * np.exp(-t / tau) * np.minimum(1.0, t / 0.001) * np.minimum(1.0, (seconds - t) / 0.005)
+
+
+ROOMY = [(2.0, 200.0, 0.05), (2.9, 3000.0, 0.02), (9.0, 800.0, 0.1), (15.0, 5000.0, 0.06), (15.8, 300.0, 0.12), (21.0, 1500.0, 0.03)]
+
+
+def dense():
+    """24 s of strokes about 0.12 s apart, each still ringing when the next one comes, but for six that have room."""
+    hits = [(start, stroke(freq, 0.75, tau)) for start, freq, tau in ROOMY]
+    clear = [0.2] + [start for start, _f, _tau in ROOMY] + [24.0]
+    for a, b in zip(clear, clear[1:]):
+        a = a if a == 0.2 else a + 0.75
+        count = round((b - a) / 0.12)
+        hits += [(a + (b - a) * i / count, stroke((400.0, 900.0, 2000.0)[i % 3], (b - a) / count, 0.05, seed=i)) for i in range(count)]
+    return place(hits, 24.0)
+
+
+def test_whole_strokes_are_chosen_from_a_dense_performance(tmp_path):
+    sf.write(tmp_path / "dense.wav", dense(), SR)
+    cut = lambda n: L.Library().extract_sounds(str(tmp_path / "dense.wav"), mode="hits", max_sounds=n, alike_kept=3)  # noqa: E731
+    res = cut(6)
+    assert [c["start_s"] for c in res["cuts"]] == pytest.approx([start for start, _f, _tau in ROOMY], abs=0.01), "all six with room, in the piece's order"
+    assert all(c["ended_by"] == "decay" and c["room_s"] >= 0.7 and c["seconds"] < c["room_s"] for c in res["cuts"])
+    assert res["candidates"] > 100 and res["ended_by_next_onset"] >= res["candidates"] - 10 and res["kept_ended_by_next_onset"] == 0
+    more = cut(9)
+    assert {c["start_s"] for c in res["cuts"]} < {c["start_s"] for c in more["cuts"]} and more["kept"] == 9, "then the strokes that were cut off"
+    late = [c for c in more["cuts"] if c["ended_by"] == "next_onset"]
+    assert more["kept_ended_by_next_onset"] == len(late) >= 2 and all(c["seconds"] == pytest.approx(c["room_s"] + 0.002, abs=0.001) for c in late)
+
+
+@pytest.mark.parametrize("mode", ["hits", "events"])
+def test_the_kept_strokes_span_what_the_piece_holds(tmp_path, mode):
+    """Every stroke is whole: 30 much the same and loud, and four quieter ones unlike them and each other."""
+    odd = {12: (150.0, 0.12), 20: (6000.0, 0.08), 27: (400.0, 0.14), 33: (2500.0, 0.08)}
+    x = place([(0.2 + 1.0 * i, 0.5 * stroke(odd[i][0], 0.9, odd[i][1]) if i in odd else stroke(900.0, 0.9, 0.07, seed=i)) for i in range(34)], 34.5)
+    sf.write(tmp_path / "varied.wav", x, SR)
+    res = L.Library().extract_sounds(str(tmp_path / "varied.wav"), mode=mode, max_sounds=8, alike_kept=3)
+    places = [int(c["start_s"]) for c in res["cuts"]]
+    assert res["candidates"] == 34 and res["ended_by_next_onset"] == 0 and places == sorted(places)
+    assert set(odd) <= set(places), "each unlike stroke is taken, though the others are louder"
+    if mode == "hits":
+        assert len(places) == 7 and res["left_out_alike"] == 27, "three of the thirty that are alike"
+    else:
+        assert len(places) == 8 and min(places) < 9 and max(np.diff(places)) < 13, "events may be alike, and are spread over the piece"
+
+
+def test_the_floor_is_30_db_under_the_loudest_stroke(tmp_path):
+    levels = (0.0, -20.0, -27.0, -33.0)          # the loudest peaks at -6 dBFS
+    x = place([(0.2 + i, 0.6 * 10 ** (db / 20) * stroke(300.0 * 2 ** i, 0.9, 0.08)) for i, db in enumerate(levels)], 4.5)
+    sf.write(tmp_path / "quiet.wav", x, SR, subtype="FLOAT")
+    assert [int(c["start_s"]) for c in L.Library().extract_sounds(str(tmp_path / "quiet.wav"), mode="hits")["cuts"]] == [0, 1, 2]
+
+
+def test_what_ended_a_cut(tmp_path):
+    x = place([(0.2, stroke(500.0, 0.5, 0.08)), (1.2, 0.3 * stroke(500.0, 0.3, 0.3)), (1.5, stroke(900.0, 3.0, 9.0)), (5.0, stroke(700.0, 1.0, 9.0))], 5.5)
+    sf.write(tmp_path / "ends.wav", x, SR)
+    for mode in ("hits", "events"):
+        res = L.Library().extract_sounds(str(tmp_path / "ends.wav"), mode=mode, max_seconds=2.0)
+        assert [c["ended_by"] for c in res["cuts"]] == ["decay", "next_onset", "limit", "piece_end"], mode
+        assert [c["room_s"] for c in res["cuts"]] == pytest.approx([1.0, 0.3, 3.5, 0.5], abs=0.03) and res["ended_by_next_onset"] == res["kept_ended_by_next_onset"] == 1
+    assert "ended_by_next_onset" not in L.Library().extract_sounds(str(tmp_path / "ends.wav"), mode="notes")
+
+
+def test_rows_give_the_room_and_the_level_only_when_it_differs():
+    limited = S.generate_sounds("congas", "hits", max_sounds=6, client=FakeClient(np.clip(1.5 * dense(), -0.5, 0.5)))
+    assert all("peak_dbfs_in_piece" not in s and s["room_s"] >= 0.7 for s in limited["sounds"])
+    assert limited["cut"]["kept_ended_by_next_onset"] == 0 and limited["cut"]["ended_by_next_onset"] > 100
+    toms = place([(0.5 + i, tone(110.0 * 2 ** (i / 3), 0.5, tau=0.1) * (1 - 0.1 * i)) for i in range(6)], 6.5)
+    assert len({s["peak_dbfs_in_piece"] for s in S.generate_sounds("toms", "hits", client=FakeClient(toms))["sounds"]}) > 1
+    assert all("room_s" not in s for s in S.generate_sounds("a bell", "notes", client=FakeClient(gapped()))["sounds"]), "cut on silence, not at onsets"
+
+
+@pytest.mark.parametrize("name, kick", [
+    ("60 Hz with its harmonics", tone(60.0, 0.9, tau=0.2, amp=0.5)),
+    ("a 40 Hz sine", 0.8 * np.sin(2 * np.pi * 40.0 * np.arange(int(0.9 * SR)) / SR) * np.exp(-np.arange(int(0.9 * SR)) / (0.4 * SR))),
+])
+def test_a_low_kick_is_one_stroke(tmp_path, name, kick):
+    """The 5 ms frames of the onset detector are shorter than one cycle, so the waveform itself looked like onsets 65 to 80 ms apart."""
+    kick = kick * np.minimum(1.0, np.arange(len(kick))[::-1] / (0.05 * SR))
+    hat = 0.2 * np.random.default_rng(2).uniform(-1, 1, 2400) * np.exp(-np.arange(2400) / (0.01 * SR))
+    sf.write(tmp_path / "kicks.wav", place([(0.3 + 1.1 * i, kick) for i in range(5)], 6.0), SR)
+    res = L.Library().extract_sounds(str(tmp_path / "kicks.wav"), mode="hits", max_sounds=48, alike_kept=48)
+    assert res["candidates"] == 5, f"{name}: cuts of {sorted({c['seconds'] for c in res['cuts']})} s"
+    assert [c["start_s"] for c in res["cuts"]] == pytest.approx([0.3 + 1.1 * i for i in range(5)], abs=0.012) and all(c["seconds"] > 0.6 for c in res["cuts"])
+    sf.write(tmp_path / "close.wav", place([(0.3 + 0.3 * i, kick) for i in range(5)] + [(2.2, kick), (2.5, hat)], 4.0), SR)
+    close = L.Library().extract_sounds(str(tmp_path / "close.wav"), mode="hits", max_sounds=48, alike_kept=48)
+    assert [c["start_s"] for c in close["cuts"]] == pytest.approx([0.3, 0.6, 0.9, 1.2, 1.5, 2.2, 2.5], abs=0.015), "a new kick, or a hat, over one that still rings"
 
 
 def test_alike_cuts(tmp_path):
@@ -330,7 +423,8 @@ def test_generated_kinds_keep_a_few_takes_of_the_same_sound():
     assert S.generate_sounds("a bell", "notes", client=FakeClient(same))["cut"] == {"mode": "notes", "candidates": 5, "kept": 2, "left_out_alike": 3}
     assert S.generate_sounds("a riff", "phrases", client=FakeClient(same))["cut"]["kept"] == 2
     toms = place([(0.5 + i, tone(110.0, 0.5, tau=0.1) * (1 - 0.05 * i)) for i in range(6)], 6.5)
-    assert S.generate_sounds("a floor tom", "hits", client=FakeClient(toms))["cut"] == {"mode": "hits", "candidates": 6, "kept": 3, "left_out_alike": 3}
+    assert S.generate_sounds("a floor tom", "hits", client=FakeClient(toms))["cut"] == {"mode": "hits", "candidates": 6, "kept": 3, "left_out_alike": 3,
+                                                                                            "ended_by_next_onset": 0, "kept_ended_by_next_onset": 0}
 
 
 def test_the_best_loops_are_saved_beside_the_piece():
@@ -371,7 +465,7 @@ def test_texture_windows_do_not_overlap_and_differ():
 def test_silence_yields_no_sounds_and_says_what_to_do():
     res = S.generate_sounds("a bell", "notes", client=FakeClient(np.zeros(5 * SR)))
     assert res["sounds"] == [] and "extract_sounds" in res["next"] and os.path.isfile(res["piece"]["path"])
-    assert res["measured"]["key"] is None
+    assert res["measured"]["key_estimate_rough"] is None and res["measured"]["pitches_of_cuts"] == {}
 
 
 # ----------------------------------------------------------------------------- records, names, search
@@ -452,18 +546,21 @@ def cadence(*roots):
     return place([(0.1 + 2.0 * i, c) for i, c in enumerate(chords)], 0.1 + 2.0 * len(roots))
 
 
-def test_key_against_the_one_asked():
-    x = cadence(0, 5, 7, 0)
-    assert S.generate_sounds("chords", "notes", key="C major", client=FakeClient(x))["measured"]["key"] == "C major"
-    ask = lambda key: [s for s in S.generate_sounds("chords", "notes", key=key, client=FakeClient(x))["asked_vs_measured"] if "measures" in s]  # noqa: E731
-    assert ask("C") == ask("C major") == [] and "F# minor was asked for" in ask("F# minor")[0]
-    assert "relative key" in ask("A minor")[0] and "relative key" not in ask("C minor")[0] and "second best" in ask("G major")[0]
+def test_the_key_estimate_is_reported_and_contradicts_nobody():
+    res = S.generate_sounds("chords", "notes", key="F# minor", client=FakeClient(cadence(0, 5, 7, 0)))
+    assert res["measured"]["key_estimate_rough"] == "C major" and res["measured"]["key_correlation"] > 0.5 and "key" not in res["measured"]
+    assert not any("F# minor" in s or "C major" in s for s in res["asked_vs_measured"])
 
 
-@pytest.mark.parametrize("text, key", [("E minor", (4, "minor")), ("Bbm", (10, "minor")), ("F# major", (6, "major")), ("a flat", (8, None)), ("Cb", (11, None)),
-                                       ("D dorian", (2, None)), ("G Maj", (7, "major")), ("bright", None), ("", None), (None, None)])
-def test_keys_are_read(text, key):
-    assert S._parse_key(text) == key
+def test_the_pitches_of_the_cuts_are_counted():
+    """E minor, mostly its tonic; the noise at the end has no pitch to count."""
+    notes = [tone(f, 1.0) for f in (164.8, 196.0, 329.6, 246.9, 164.8 * 2 ** (1 / 100), 493.9)] + [np.random.default_rng(3).uniform(-0.3, 0.3, SR)]
+    x = place([(0.5 + 2.0 * i, n) for i, n in enumerate(notes)], 0.5 + 2.0 * len(notes))
+    res = S.generate_sounds("a voice", "notes", key="E minor", client=FakeClient(x))
+    pitches = res["measured"]["pitches_of_cuts"]
+    assert pitches == {"E": 3, "B": 2, "G": 1} and list(pitches)[0] == "E" and len(res["sounds"]) == 7
+    assert "pitches_of_cuts" not in S.generate_sounds("a drone", "texture", client=FakeClient(drone()))["measured"]
+    assert "pitches_of_cuts" in S.GUIDE and "key_estimate_rough" in S.GUIDE
 
 
 def test_a_short_piece_is_reported():
