@@ -18,11 +18,26 @@ def _recorder(audio_device: int | None, samplerate: int = 48000) -> Recorder | N
     return Recorder(audio_device, channels=2, samplerate=samplerate, blocksize=128)
 
 
+def _clean_up(cause: BaseException, step: Callable[[], Any]) -> None:
+    """Run one clean-up step while `cause` is on its way out; a failure is noted on `cause` and does not replace it."""
+    try:
+        step()
+    except Exception as e:
+        cause.add_note(f"cleaning up failed too: {type(e).__name__}: {e}")
+
+
+def _add_hook_errors(out: dict[str, Any], midi: Midi) -> None:
+    if midi.hook_errors:
+        text = f"the hook for incoming MIDI messages failed ({'; '.join(midi.hook_errors)}): marks taken from the device's notes may be missing"
+        out["warning"] = f"{out['warning']}; {text}" if out.get("warning") else text
+
+
 def play_pattern(midi: Midi, bpm: float, bars: int, audio_device: int | None = None, pre_roll: float = 0.7, tail: float = 1.0,
                  stage: Callable[[str], None] | None = None, cancel=None,
                  clock_automation: dict[int, list[dict]] | None = None) -> dict[str, Any]:
     """MIDI START then 24 PPQN clock for `bars` 4/4 bars, STOP at the end; captures the device's MIDI note output and,
-    with an audio device, the USB audio. The device must be set to receive MIDI clock (system setting 101)."""
+    with an audio device, the USB audio. The device must be set to receive MIDI clock (system setting 101). A cancel during the
+    clock ends it early and is reported in the result; however this ends, the clock thread is gone and STOP has followed START."""
     rec = _recorder(audio_device)
     marks: list[tuple[int, int, int]] = []
 
@@ -30,11 +45,18 @@ def play_pattern(midi: Midi, bpm: float, bars: int, audio_device: int | None = N
         if msg.type == "note_on" and msg.velocity > 0 and rec is not None and rec._stream is not None:
             marks.append((rec.mark(f"midi{len(marks)}"), msg.note, msg.velocity))
 
-    midi.on_message_hook = on_midi
-    midi.capture_start()
-    if rec is not None:
-        rec.start()
+    def halt_clock() -> None:
+        driver.halt()
+        if driver.ident is not None:
+            driver.join()
+
+    driver: ClockDriver | None = None
+    midi.hook_errors.clear()
     try:
+        midi.capture_start()
+        if rec is not None:
+            rec.start()
+        midi.on_message_hook = on_midi
         time.sleep(pre_roll)
         check(cancel)
         driver = ClockDriver(midi, bpm, clocks=int(bars) * 96, send_stop=True,
@@ -46,14 +68,23 @@ def play_pattern(midi: Midi, bpm: float, bars: int, audio_device: int | None = N
         while driver.is_alive():
             driver.join(0.2)
             if cancel is not None and cancel.is_set():
-                driver.halt()
-                driver.join()
+                halt_clock()
                 break
+        if driver.error is not None:
+            raise RuntimeError(f"the MIDI clock failed after {len(driver.clock_times)} of {driver.clocks} clocks, so the pattern was not played "
+                               f"to its end: {type(driver.error).__name__}: {driver.error}") from driver.error
         time.sleep(tail)
-    finally:
-        recording = rec.stop() if rec is not None else None
-        events = midi.capture_stop()
+    except BaseException as e:
+        if driver is not None:
+            _clean_up(e, halt_clock)
         midi.on_message_hook = None
+        midi.capture_stop()
+        if rec is not None:
+            _clean_up(e, rec.stop)
+        raise
+    midi.on_message_hook = None
+    events = midi.capture_stop()
+    recording = rec.stop() if rec is not None else None
     t0 = driver.started_at or time.perf_counter()
     note_ons = [{"time_s": round(t - t0, 4), "note": m.note, "velocity": m.velocity, "channel": m.channel + 1}
                 for t, m in events if m.type == "note_on" and m.velocity > 0]
@@ -67,23 +98,28 @@ def play_pattern(midi: Midi, bpm: float, bars: int, audio_device: int | None = N
         out["recording"] = recording
         out["start_sample"] = recording.mark_sample("start")
         out["midi_marks"] = marks
+    _add_hook_errors(out, midi)
     return out
 
 
 def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | None = None, pre_roll: float = 0.5, tail: float = 1.0,
                cancel=None) -> dict[str, Any]:
-    """Send note events at their scheduled times: each has time_s, note, velocity, duration_s (and optional channel)."""
+    """Send note events at their scheduled times: each has time_s, note, velocity, duration_s (and optional channel).
+    A cancel or a failure on the way switches off every note that is on, sends all-notes-off and sustain-off on the channels
+    used, stops the recorder and is raised again."""
     rec = _recorder(audio_device)
-    if rec is not None:
-        rec.start()
     sent = []
+    offs: list[tuple[float, int, int]] = []         # the notes that are on: (when to switch off, note, channel)
+    channels: set[int] = set()
+    midi.hook_errors.clear()
     try:
+        if rec is not None:
+            rec.start()
         time.sleep(pre_roll)
         t0 = time.perf_counter()
         if rec is not None:
             rec.mark("start")
         pending = sorted(({**e, "off": e["time_s"] + e.get("duration_s", 0.25)} for e in events), key=lambda e: e["time_s"])
-        offs: list[tuple[float, int, int]] = []
         i = 0
         while i < len(pending) or offs:
             check(cancel)
@@ -95,8 +131,9 @@ def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | Non
                 if next_off > now:
                     time.sleep(min(0.0005, next_off - now))
                     continue
-                _t, note, ch = offs.pop(0)
+                _t, note, ch = offs[0]
                 midi.note_off(note, ch)
+                offs.pop(0)                         # only once it is off: when the send fails, the clean-up tries again
                 continue
             if next_on is None:
                 break
@@ -108,12 +145,17 @@ def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | Non
             ch = int(e.get("channel", 1)) - 1 if e.get("channel") else midi.channel
             if rec is not None:
                 rec.mark(f"n{len(sent)}")
+            channels.add(ch)
+            offs.append((e["off"], int(e["note"]), ch))     # before the send: a note-on that fails may still have gone out
             t_sent = midi.note_on(int(e["note"]), int(e.get("velocity", 100)), ch)
             sent.append({"time_s": round(t_sent - t0, 4), "scheduled_s": e["time_s"], "note": int(e["note"]), "velocity": int(e.get("velocity", 100))})
-            offs.append((e["off"], int(e["note"]), ch))
         time.sleep(tail)
-    finally:
-        recording = rec.stop() if rec is not None else None
+    except BaseException as e:
+        _clean_up(e, lambda: midi.release([(note, ch) for _t, note, ch in offs], sorted(channels)))
+        if rec is not None:
+            _clean_up(e, rec.stop)
+        raise
+    recording = rec.stop() if rec is not None else None
     out: dict[str, Any] = {"sent": sent}
     if recording is not None:
         out["recording"] = recording
@@ -132,6 +174,7 @@ def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | Non
         stuck = stuck_audio(recording)
         if stuck:
             out["warning"] = stuck
+    _add_hook_errors(out, midi)
     return out
 
 
