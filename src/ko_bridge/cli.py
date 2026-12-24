@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import secrets
 import shutil
 import sys
 
@@ -22,12 +21,7 @@ def _registration() -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ko-bridge", description="MCP bridge to a Teenage Engineering EP-133 K.O. II")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("serve", help="run the MCP server")
-    s.add_argument("--http", action="store_true", help="Streamable HTTP instead of stdio")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8766)
-    s.add_argument("--path-secret", default=None, help="random path segment; 'auto' generates one")
-    s.add_argument("--public", action="store_true", help="accept any Host header (behind a tunnel)")
+    sub.add_parser("serve", help="run the MCP server over stdio")
     sub.add_parser("status", help="config and device presence")
     b = sub.add_parser("backup", help="back up projects (and sounds) now, in the foreground")
     b.add_argument("--no-sounds", action="store_true")
@@ -37,12 +31,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "serve":
         from .server import run
-        secret = secrets.token_urlsafe(18) if a.path_secret == "auto" else a.path_secret
-        if a.http and a.public and not secret:
-            ap.error("--public needs --path-secret (use 'auto')")
-        if a.http:
-            print(f"ko-bridge MCP server on http://{a.host}:{a.port}/{secret + '/' if secret else ''}mcp", file=sys.stderr)
-        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public)
+        run()
         return 0
     if a.cmd == "status":
         from .server import get_status
