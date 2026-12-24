@@ -1,6 +1,6 @@
 """The ko-bridge MCP server: lets a model drive a connected EP-133 K.O. II.
 
-Runs over stdio (Claude Desktop, Claude Code) or Streamable HTTP. Every tool talks to the real device; one device
+Runs over stdio (Claude Desktop, Claude Code). Every tool talks to the real device; one device
 operation at a time (a process lock here, epsysex's file lock across processes); anything longer than a chat tool call
 runs as a job.
 """
@@ -1132,12 +1132,6 @@ def cancel_job(job_id: str) -> dict[str, Any]:
     return JOBS.cancel(job_id).snapshot()
 
 
-def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8766, path_secret: str | None = None, public: bool = False) -> None:
+def run() -> None:
     C.load_secrets()   # GEMINI_API_KEY and friends from ~/Music/ko-bridge/secrets.env (or op-bridge's); values are never logged
-    if transport == "stdio":
-        _server.run(transport="stdio")
-        return
-    from mcp.server.transport_security import TransportSecuritySettings
-    path = f"/{path_secret}/mcp" if path_secret else "/mcp"
-    sec = TransportSecuritySettings(enable_dns_rebinding_protection=False) if public else None
-    _server.run(transport="streamable-http", host=host, port=port, streamable_http_path=path, transport_security=sec)
+    _server.run(transport="stdio")
