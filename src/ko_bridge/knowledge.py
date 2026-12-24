@@ -1,6 +1,19 @@
 """What a model needs to know to wield the EP-133 through ko-bridge: guides and exact human key presses."""
 from __future__ import annotations
 
+import os
+import re
+import unicodedata
+
+from . import config as C
+
+REFERENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docs", "reference")
+MANUAL_FILE = "ep-133-guide.txt"
+MANUAL_MISSING = ("manual not found: Teenage Engineering's EP-133 K.O. II guide is not distributed with ko-bridge. In a checkout run: "
+                  "uv run scripts/fetch-manual.py (about 20 requests to teenage.engineering; docs/reference/README.md says more). An installed "
+                  f"copy reads the same file from the folder reference in KO_BRIDGE_HOME: add --out <KO_BRIDGE_HOME>/reference/{MANUAL_FILE}. "
+                  'get_guide("device") holds what was verified on the real device.')
+
 QUICKSTART = """ko-bridge quickstart: a beat on the EP-133 in five moves.
 
 1. get_status: the device must show midi and audio connected. Read midi_clock; play_pattern needs "in" (setting 101),
@@ -166,9 +179,152 @@ GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT,
           "human": "Topics for human_steps: " + ", ".join(sorted(HUMAN_STEPS))}
 
 
-def guide(topic: str) -> str:
-    return GUIDES.get(topic, "unknown guide; known: " + ", ".join(sorted(GUIDES)))
+def guide(topic: str, section: str | None = None) -> str:
+    if topic == "manual":
+        return manual(section)
+    return GUIDES.get(topic, "unknown guide; known: " + ", ".join(sorted([*GUIDES, "manual"])))
 
 
 def human_steps(topic: str) -> str:
     return HUMAN_STEPS.get(topic, "unknown topic; known: " + ", ".join(sorted(HUMAN_STEPS)))
+
+
+# ------------------------------------------------------------------ Teenage Engineering's guide, if fetched locally
+
+def manual_path() -> str:
+    """Where the guide's text is: docs/reference of the checkout, or the folder reference of KO_BRIDGE_HOME, which an installed
+    copy without a checkout can use. The first of them when it is in neither."""
+    places = [os.path.join(REFERENCE_DIR, MANUAL_FILE), os.path.join(C.HOME, "reference", MANUAL_FILE)]
+    return next((p for p in places if os.path.exists(p)), places[0])
+
+
+def _read_manual() -> str | None:
+    path = manual_path()
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _manual_pages(text: str) -> list[tuple[int, str, list[tuple[str, str]]]]:
+    """The pages as (number, slug, sections), a section being (anchor, text); what stands before the first anchor is "top"."""
+    parts = re.split(r"^===== PAGE (\d+) (\S+) =====$", text, flags=re.M)
+    pages = []
+    for n, slug, body in zip(parts[1::3], parts[2::3], parts[3::3]):
+        cuts = re.split(r"^--- (\S.*?) ---$", body, flags=re.M)
+        pages.append((int(n), slug, [(anchor, t.strip()) for anchor, t in zip(["top", *cuts[1::2]], cuts[::2])]))
+    return pages
+
+
+def _label(n: int, slug: str, anchor: str) -> str:
+    return f"[page {n} {slug} · {anchor}]"
+
+
+def _manual_contents(text: str, pages: list) -> str:
+    head = [line for line in text.split("\n===== PAGE ", 1)[0].splitlines() if line.startswith(("# version:", "# fetched:"))]
+    out = ["Teenage Engineering's EP-133 K.O. II guide, a local copy. search_manual finds a word or phrase.", *head, "",
+           f'{len(pages)} pages; read one with get_guide("manual", section=<number or name>), or a section of one with its anchor or the '
+           'number before it (section="8.2.3"). A whole number is a page of this list, not a chapter of the guide:', ""]
+    for n, slug, sections in pages:
+        out += [f"{n}. {slug}", *(f"   {anchor}" for anchor, _ in sections if anchor != "top")]
+    return "\n".join(out)
+
+
+def manual(section: str | None = None) -> str:
+    """The guide by page (number or slug) or by section (anchor, or the number it starts with); without a section, or with one it
+    does not have, its contents."""
+    text = _read_manual()
+    if text is None:
+        return MANUAL_MISSING
+    pages = _manual_pages(text)
+    wanted = (section or "").strip().lower()
+    if not wanted:
+        return _manual_contents(text, pages)
+    for n, slug, sections in pages:
+        if wanted in (str(n), slug.lower()):
+            return "\n\n".join(f"{_label(n, slug, anchor)}\n{body}" for anchor, body in sections if body)
+    every = [(n, slug, anchor, body) for n, slug, sections in pages for anchor, body in sections if anchor != "top"]
+    number = wanted.rstrip(".")
+    found = ([s for s in every if s[2].lower() == wanted]
+             or [s for s in every if (m := re.match(r"[\d.]*\d", s[2])) and m[0] == number])
+    if found:
+        return "\n\n".join(f"{_label(n, slug, anchor)}\n{body}" for n, slug, anchor, body in found)
+    return f"the manual has no section {_shortened(section)!r}; these are its pages and sections.\n\n" + _manual_contents(text, pages)
+
+
+# What a question is made of rather than about; a page need not have these words.
+_QUESTION_WORDS = set("a an the i my me we you your it its this that these is are was be do does did can could should will would how what when where which why who "
+                      "to in into on of for from with at by as and or if there".split())
+_PASSAGES, _BEFORE, _PASSAGE_CHARS, _RESULT_CHARS = 6, 150, 600, 5900
+# What may stand between two words of a phrase: the guide writes its keys in parentheses, table cells are parted by "|"
+_BETWEEN = r"[\s()\[\]|-]"
+
+
+def _shortened(text: str, longest: int = 80) -> str:
+    return text if len(text) <= longest else text[:longest] + "..."
+
+
+def _plain(text: str) -> str:
+    """Text as somebody would type it: ligatures as letters, dashes and quotes as plain ones, words broken at the end of a line
+    whole again, line breaks as spaces."""
+    text = re.sub("[\u2010-\u2015]", "-", re.sub("[\u2018\u2019]", "'", unicodedata.normalize("NFKC", text)))
+    return " ".join(re.sub(r"(\w)-\n\s*(\w)", r"\1\2", text).split())
+
+
+def _in_text(*words: str) -> str:
+    """A pattern for words in a row, with a space, a hyphen, a parenthesis or a line end between them ("count-in" is also "count
+    in", "hold shift" also "hold (SHIFT)"). It starts at the start of a word, and a short last word is whole: "cut" is in
+    "cutoff", but "eq" is not in "sequencer"."""
+    return r"(?<!\w)" + f"{_BETWEEN}*".join(map(re.escape, words)) + (r"(?!\w)" if len(words[-1]) < 3 else "")
+
+
+def manual_search(query: str) -> str:
+    """Passages of the guide with their page and section: where the phrase stands, across line breaks, or, when it stands nowhere,
+    the pages that have all the words it is about, those that say them most often first. Always under 6,000 characters."""
+    text = _read_manual()
+    if text is None:
+        return MANUAL_MISSING
+    q = _plain(query).lower()
+    words = re.findall(r"[\w'#]+", q)
+    if not words:
+        raise ValueError("give a word or a phrase to look for")
+    phrase = re.compile(_in_text(*(w for w in re.split(f"{_BETWEEN}+", q) if w)), re.I)
+    pages = [(n, slug, [(anchor, _plain(body)) for anchor, body in sections]) for n, slug, sections in _manual_pages(text)]
+
+    def passage(body: str, at: int) -> tuple[str, int]:
+        start, end = max(0, at - _BEFORE), max(0, at - _BEFORE) + _PASSAGE_CHARS
+        return ("..." if start else "") + body[start:end] + ("..." if end < len(body) else ""), end
+
+    hits, lead = [], ""
+    for n, slug, sections in pages:
+        for anchor, body in sections:
+            shown = 0
+            for m in phrase.finditer(body):
+                if m.start() >= shown:                                # a second place inside the passage before it is already shown
+                    found, shown = passage(body, m.start())
+                    hits.append((_label(n, slug, anchor), found))
+    if not hits:
+        words = list(dict.fromkeys([w for w in words if w not in _QUESTION_WORDS] or words))
+        patterns = [re.compile(_in_text(w), re.I) for w in words]
+        ranked = []
+        for n, slug, sections in pages:
+            places = [[[m.start() for m in p.finditer(body)] for p in patterns] for _, body in sections]
+            if all(any(section[i] for section in places) for i in range(len(patterns))):
+                # the passage comes from the section that has most of the words, then says them most often
+                best = max(range(len(sections)), key=lambda i: (sum(map(bool, places[i])), sum(map(len, places[i])), -i))
+                anchor, body = sections[best]
+                first = min(at for found in places[best] for at in found)
+                ranked.append((-sum(len(found) for section in places for found in section), n, _label(n, slug, anchor), passage(body, first)[0]))
+        hits = [(label, found) for _, _, label, found in sorted(ranked)]
+        named = _shortened(" and ".join(map(repr, words)), 300)
+        lead = f"no section has {_shortened(query)!r} as a phrase; these pages have {named}, the ones that say it most often first:\n\n"
+    if not hits:
+        return f"no match for {_shortened(query)!r} in the manual"
+    out = lead + "\n\n".join(f"{label} {found}" for label, found in hits[:_PASSAGES])
+    shown_labels = {label for label, _ in hits[:_PASSAGES]}
+    also = list(dict.fromkeys(label for label, _ in hits[_PASSAGES:] if label not in shown_labels))
+    if also:
+        out += "\n\nalso in: "
+        fits = [label for i, label in enumerate(also) if len(out) + sum(len(x) + 2 for x in also[:i + 1]) < _RESULT_CHARS - 20]
+        out += ", ".join(fits) + (f" and {len(also) - len(fits)} more" if len(fits) < len(also) else "")
+    return out[:_RESULT_CHARS]

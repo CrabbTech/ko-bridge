@@ -46,7 +46,8 @@ written as a whole from a spec (write_project, with assign_pads and write_patter
 checkpointed and can be undone (restore_checkpoint). Playback from the Mac needs the device set to receive MIDI clock
 (human_steps("midi_clock_in")); play_pattern then records the result and grades it against the grid, play_notes plays
 pads live. Anything longer than about 25 s comes back at once as a job: poll job_status(job_id) and send no other
-device calls meanwhile. System settings cannot be read or written over USB: human_steps gives the key presses."""
+device calls meanwhile. System settings cannot be read or written over USB: human_steps gives the key presses,
+and search_manual searches the device's own guide."""
 
 
 def _version() -> str:
@@ -110,7 +111,7 @@ Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
 SampleRate = Literal[26250, 32000, 46875, 48000]
-GuideTopic = Literal["quickstart", "device", "project", "library", "human"]
+GuideTopic = Literal["quickstart", "device", "project", "library", "human", "manual"]
 HumanStepTopic = Literal[tuple(sorted(knowledge.HUMAN_STEPS))]
 MidiClock = Literal["unknown", "off", "in", "out"]
 
@@ -283,9 +284,15 @@ def get_status() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=RO)
-def get_guide(topic: GuideTopic = "quickstart") -> str:
-    """Reference: quickstart (a beat in five moves), device (what was verified on the real EP-133), project (the write_project spec), library (finding sounds: measured features, labels, meaning and examples; vibe distance), human (the human_steps topics)."""
-    return knowledge.guide(topic)
+def get_guide(topic: GuideTopic = "quickstart", section: str | None = None) -> str:
+    """Reference: quickstart (a beat in five moves), device (what was verified on the real EP-133), project (the write_project spec), library (finding sounds: measured features, labels, meaning and examples; vibe distance), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
+    return knowledge.guide(topic, section)
+
+
+@mcp.tool(annotations=RO)
+def search_manual(query: str) -> str:
+    """Search the device's own manual (Teenage Engineering's EP-133 K.O. II guide, if fetched locally; get_guide("manual") says which version) for a word or phrase, or for pages with all its words; get_guide("manual", section=...) reads a whole section."""
+    return knowledge.manual_search(query)
 
 
 @mcp.tool(annotations=RO)
