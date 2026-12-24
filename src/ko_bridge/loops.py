@@ -178,7 +178,8 @@ _MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3
 
 
 def chroma(x: np.ndarray, sr: int, fmin: float = 60.0, fmax: float = 2000.0, win: int = 32768) -> np.ndarray:
-    """Energy per pitch class over the whole signal (log-compressed spectrum, fmin..fmax), normalised to sum 1."""
+    """Energy per pitch class over the whole signal (log-compressed spectrum, fmin..fmax), normalised to sum 1. All zeros
+    when the signal is silent or not longer than one analysis window (`win` samples)."""
     m = an.mono(x).astype(np.float64)
     acc = np.zeros(12)
     freqs = np.fft.rfftfreq(win, 1 / sr)
@@ -192,9 +193,19 @@ def chroma(x: np.ndarray, sr: int, fmin: float = 60.0, fmax: float = 2000.0, win
     return acc / (acc.sum() + 1e-12)
 
 
+def _no_chroma_note(x: np.ndarray, sr: int, win: int) -> str:
+    if len(x) <= win:
+        return f"too short: {len(x) / sr:.2f} s, and the analysis window is {win / sr:.2f} s"
+    return "no pitched energy in the analysed range"
+
+
 def estimate_key(x: np.ndarray, sr: int) -> dict[str, Any]:
-    """The key whose Krumhansl profile correlates best with the chroma: tonic pitch class, mode, and the runner-up."""
+    """The key whose Krumhansl profile correlates best with the chroma: tonic pitch class, mode, and the runner-up. When
+    the signal is silent or too short for one analysis window the key fields are None and `note` says why."""
     c = chroma(x, sr)
+    if not c.any():
+        return {"tonic": None, "pc": None, "mode": None, "correlation": 0.0, "margin": 0.0, "runner_up": None, "chroma": {},
+                "note": _no_chroma_note(x, sr, 32768)}
     scores = []
     for k in range(12):
         for mode, prof in (("major", _MAJOR), ("minor", _MINOR)):
@@ -222,8 +233,11 @@ def semitone_shift_to(piece: dict[str, Any], target_pc: int, target_mode: str, l
 
 
 def bass_pitch_class(x: np.ndarray, sr: int, fmin: float = 38.0, fmax: float = 250.0) -> dict[str, Any]:
-    """The pitch class the bass register sits on most (chroma restricted to fmin..fmax): what a sub should double."""
+    """The pitch class the bass register sits on most (chroma restricted to fmin..fmax): what a sub should double. When
+    the signal is silent or too short for one analysis window the fields are None and `note` says why."""
     c = chroma(x, sr, fmin=fmin, fmax=fmax, win=65536)
+    if not c.any():
+        return {"pc": None, "name": None, "weight": 0.0, "runner_up": None, "runner_up_weight": 0.0, "note": _no_chroma_note(x, sr, 65536)}
     order = np.argsort(c)[::-1]
     return {"pc": int(order[0]), "name": PITCH_CLASSES[order[0]], "weight": round(float(c[order[0]]), 3),
             "runner_up": PITCH_CLASSES[order[1]], "runner_up_weight": round(float(c[order[1]]), 3)}

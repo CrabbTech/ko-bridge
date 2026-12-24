@@ -3,8 +3,8 @@
 Records come from the device (every slot of the newest backup, with TE's display names and metadata), from WAVs imported
 on the Mac (not necessarily loaded on the device) and from uploads. Each record carries measured features (length,
 attack, decay, brightness, pitch and its confidence, low/high energy shares), labels (a fixed category vocabulary plus
-descriptors; from the name when it says something, otherwise guessed from the features and marked so) and free user
-tags. The index lives at ~/Music/ko-bridge/library/index.json; imported audio is copied to ~/Music/ko-bridge/library/wav/.
+descriptors; from the name when it says something, otherwise guessed from the features and marked so, unless the importer
+gave the category), free user tags and an optional free-text description. The index lives at ~/Music/ko-bridge/library/index.json; imported audio is copied to ~/Music/ko-bridge/library/wav/.
 """
 from __future__ import annotations
 
@@ -24,12 +24,12 @@ from . import config as C
 
 CATEGORIES = ("kick", "snare", "rim", "clap", "hat_closed", "hat_open", "ride", "crash", "cymbal", "tom", "shaker", "tambourine",
               "conga", "bongo", "cowbell", "clave", "perc", "bass", "sub", "reese", "chord", "pad", "string", "piano", "keys", "organ",
-              "pluck", "stab", "lead", "brass", "wind", "guitar", "bell", "vocal", "fx", "texture", "loop", "unknown")
+              "pluck", "stab", "lead", "brass", "wind", "guitar", "bell", "vocal", "fx", "texture", "loop", "note", "phrase", "hit", "unknown")
 DESCRIPTORS = ("short", "medium", "long", "sustained", "decaying", "bright", "dark", "punchy", "soft", "noisy", "tonal", "pitched",
                "stereo", "low", "high")
 BANKS = (("kick", 1, 99), ("snare", 100, 199), ("hat", 200, 299), ("perc", 300, 399), ("bass", 400, 499), ("melodic", 500, 599), ("user", 600, 999))
 BANK_CATEGORY = {"kick": "kick", "snare": "snare", "hat": "hat_closed", "perc": "perc", "bass": "bass", "melodic": "keys"}
-ExtractMode = Literal["hits", "notes", "phrases"]
+ExtractMode = Literal["hits", "notes", "phrases", "events", "windows"]
 
 # name fragments -> categories (TE's factory names are descriptive; checked longest fragment first)
 NAME_RULES = [
@@ -382,10 +382,14 @@ def is_placeholder(name: str | None) -> bool:
     return not name or bool(re.fullmatch(r"\s*\d*\s*sample_\d+\s*|\s*\d+\.pcm\s*|\s*\d+[-_]\d+_\d+\s*", name))
 
 
-def label(record: dict[str, Any]) -> None:
+def label(record: dict[str, Any], category: str | None = None, label_source: str | None = None) -> None:
+    """Fill in category, label_source, labels and character. A given `category` is stored as it is (label_source "given"
+    unless named); otherwise the name decides, and when it says nothing the features do."""
     f = record.get("features", {})
     name_cat = category_from_name(record.get("name"))
-    if name_cat:
+    if category:
+        record["category"], record["label_source"] = category, label_source or "given"
+    elif name_cat:
         record["category"], record["label_source"] = name_cat, "name"
     else:
         record["category"], record["label_source"] = guess_category(f, record.get("bank")), "guessed"
@@ -396,6 +400,83 @@ def label(record: dict[str, Any]) -> None:
     if is_placeholder(record.get("name")):
         record["auto_name"] = auto_name(record)
         record["labels"].append("placeholder-name")
+
+
+# ----------------------------------------------------------------------------- cutting
+
+def _cut_pitch(c: dict[str, Any], m: np.ndarray, sr: int) -> float | None:
+    """The MIDI pitch of a cut when it is confidently pitched, measured as its record's will be and remembered on the cut."""
+    if "midi" not in c:
+        f = features(m[c["start"]: c["end"]], sr)
+        c["midi"] = f.get("midi_note") if f.get("pitch_confidence", 0) > 0.75 else None
+    return c["midi"]
+
+
+def _alike(a: dict[str, Any], b: dict[str, Any], m: np.ndarray, sr: int) -> bool:
+    """Two cuts of `m` with length and brightness within 15%, unless both are confidently pitched half a semitone or more apart."""
+    if abs(math.log(a["seconds"] / b["seconds"])) > 0.15 or abs(math.log((a["centroid_hz"] + 50) / (b["centroid_hz"] + 50))) > 0.15:
+        return False
+    pa, pb = _cut_pitch(a, m, sr), _cut_pitch(b, m, sr)
+    return pa is None or pb is None or abs(pa - pb) < 0.5
+
+
+def _event_spans(m: np.ndarray, sr: int, limit_s: float) -> list[tuple[int, int]]:
+    """(start, end) of sounds that follow one another without silence: from each full-band onset, at least 250 ms apart,
+    to the next one, to where the level has fallen 36 dB from the event's peak, or to limit_s; under 0.25 s is dropped.
+    The onsets are looked for in 50 ms frames, because notes ringing together beat against each other at 10 to 30 Hz and
+    shorter frames take every beat for an onset; each is then placed on the 10 ms step near it where the 50 ms after it
+    stand out most from the 50 ms before it. A strike that
+    raises the level by less than 4 dB, over notes that still ring loudly, is not found."""
+    from . import analysis as an
+
+    wide = max(1, int(sr * 0.05))
+    padded = np.concatenate([np.zeros(2 * wide), m])        # silence in front, so a sound at the very start is an onset too
+    onsets = an.all_onsets(padded, sr, rise_db=4.0, lookback_ms=100.0, refractory_ms=250.0, floor_db=-45.0, win_ms=50.0)
+    win, lev = an.frame_levels_db(m, sr, 10.0)
+    power = np.concatenate([np.full(5, 1e-6), 10 ** (np.maximum(lev, -60.0) / 10), np.full(5, 1e-6)])
+    mean = np.convolve(power, np.ones(5) / 5, mode="valid")  # mean[k] covers the 50 ms before step k, mean[k + 5] the 50 ms after it
+    step = mean[5:] / mean[:-5]
+    starts = []
+    for o in onsets:
+        lo = max(0, (o - 3 * wide) // win)
+        best = lo + int(np.argmax(step[lo: (o - wide) // win + 1]))
+        starts.append(max(0, best - 1) * win)                # one frame early, so the attack is whole
+    starts = sorted(set(starts))
+    spans = []
+    for i, a in enumerate(starts):
+        end = min(starts[i + 1] if i + 1 < len(starts) else len(m), a + int(limit_s * sr))
+        seg = lev[a // win: max(a // win + 1, end // win)]
+        if len(seg):
+            top = int(np.argmax(seg))
+            fallen = np.nonzero(seg[top:] < seg[top] - 36.0)[0]
+            if len(fallen):
+                end = min(end, a + (top + int(fallen[0]) + 1) * win)
+        if end - a >= int(0.25 * sr):
+            spans.append((a, end))
+    return spans
+
+
+def _window_spans(n: int, sr: int, limit_s: float) -> list[tuple[int, int]]:
+    """As many windows of limit_s as fit in n samples side by side, spread evenly; one shorter window when none fits."""
+    w = min(n, max(1, int(limit_s * sr)))
+    if w == 0:
+        return []
+    count = n // w
+    hop = (n - w) / (count - 1) if count > 1 else 0.0
+    return [(int(i * hop), int(i * hop) + w) for i in range(count)]
+
+
+def _most_different_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The loudest row, then always the one farthest from those already taken in level (6 dB as one step) and brightness (a third as one step)."""
+    left = sorted(rows, key=lambda r: -r["rms_db"])
+    points = {id(r): (r["rms_db"] / 6.0, math.log(r["centroid_hz"] + 50.0) / math.log(4 / 3)) for r in left}
+    out = left[:1]
+    left = left[1:]
+    while left:
+        far = max(left, key=lambda r: min(math.dist(points[id(r)], points[id(o)]) for o in out))
+        out.append(far)
+        left.remove(far)
+    return out
 
 
 # ----------------------------------------------------------------------------- the index
@@ -412,7 +493,8 @@ class Library:
 
     # -- building ---------------------------------------------------------------
     def add_pcm(self, rid: str, pcm: bytes, samplerate: int, channels: int, name: str | None, slot: int | None, source: dict[str, Any],
-                metadata: dict[str, Any] | None = None, user_tags: list[str] | None = None) -> dict[str, Any]:
+                metadata: dict[str, Any] | None = None, user_tags: list[str] | None = None, description: str | None = None,
+                category: str | None = None, label_source: str | None = None) -> dict[str, Any]:
         arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         mono = arr.reshape(-1, channels).mean(axis=1) if channels > 1 else arr
         hint_name = name or os.path.basename(str((source or {}).get("original") or (source or {}).get("path") or ""))
@@ -427,7 +509,9 @@ class Library:
                                "user_tags": list(user_tags or self.records.get(rid, {}).get("user_tags", []))}
         if metadata:
             rec["device"] = {k: metadata.get(k) for k in ("sound.rootnote", "sound.playmode", "sound.bpm", "time.mode", "sound.amplitude", "sample.start", "sample.end") if k in metadata}
-        label(rec)
+        if description:
+            rec["description"] = description
+        label(rec, category, label_source)
         self.records[rid] = rec
         return rec
 
@@ -474,7 +558,8 @@ class Library:
                 ch = x.shape[1]
                 pcm = (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
             self.add_pcm(rid, pcm, sr, ch, rec.get("name"), rec.get("slot"), src, (rec.get("device") or None) and {k.replace("sound.", "sound."): v for k, v in rec["device"].items()},
-                         rec.get("user_tags"))
+                         rec.get("user_tags"), description=rec.get("description"),
+                         category=None if rec.get("label_source") in (None, "name", "guessed") else rec.get("category"), label_source=rec.get("label_source"))
             count += 1
         return count
 
@@ -498,9 +583,11 @@ class Library:
         self.save()
         return rec
 
-    def import_audio(self, x: np.ndarray, sr: int, name: str, source: dict[str, Any], tags: list[str] | None = None, save: bool = True) -> dict[str, Any]:
+    def import_audio(self, x: np.ndarray, sr: int, name: str, source: dict[str, Any], tags: list[str] | None = None, save: bool = True,
+                     description: str | None = None, category: str | None = None, label_source: str | None = None) -> dict[str, Any]:
         """Index audio held in memory (frames x channels, float32): written as a 16-bit WAV under library/wav, named by
-        its content hash, so the same cut twice is one record."""
+        its content hash, so the same cut twice is one record. `description` is free text kept on the record and searched
+        by words; a given `category` is stored with `label_source` instead of being guessed."""
         import soundfile as sf
 
         x = np.clip(np.asarray(x, dtype=np.float32).reshape(len(x), -1), -1.0, 1.0)
@@ -509,7 +596,8 @@ class Library:
         dest = os.path.join(C.folder("library", "wav"), f"{rid}-{re.sub(r'[^A-Za-z0-9_.-]', '_', name)[:40]}.wav")
         if not os.path.exists(dest):
             sf.write(dest, x, int(sr), subtype="PCM_16")
-        rec = self.add_pcm(rid, pcm, int(sr), int(x.shape[1]), name[:20], None, {"kind": "import", "path": dest, **source}, None, tags)
+        rec = self.add_pcm(rid, pcm, int(sr), int(x.shape[1]), name[:20], None, {"kind": "import", "path": dest, **source}, None, tags,
+                           description=description, category=category, label_source=label_source)
         if save:
             self.save()
         return rec
@@ -533,14 +621,22 @@ class Library:
 
     def extract_sounds(self, path: str, mode: ExtractMode = "hits", max_sounds: int = 12, prefix: str | None = None, tags: list[str] | None = None,
                        origin: str | None = None, max_seconds: float | None = None, normalize_dbfs: float = -1.0,
-                       centroid_min_hz: float | None = None, centroid_max_hz: float | None = None) -> dict[str, Any]:
+                       centroid_min_hz: float | None = None, centroid_max_hz: float | None = None, description: str | None = None,
+                       category: str | None = None, label_source: str | None = None, name_base: str | None = None,
+                       alike_kept: int = 1) -> dict[str, Any]:
         """Cut a longer recording into single sounds and index each one: "hits" are transient one-shots (from an onset to
         the next one or to where the sound has fallen 36 dB, at most max_seconds, default 2 s), "notes" are held pitched
         segments (level above -40 dBFS for at least 0.3 s, at most 4 s), "phrases" silence-delimited passages (at most
-        8 s). Candidates are ranked by level and kept distinct in length and brightness, up to max_sounds; a centroid band
-        (Hz, measured on the first 100 ms) keeps only hits of a certain brightness, so shouts can be told from thumps.
-        Each cut gets 2 ms fades, peak normalisation and a name "<prefix> <mode><n>" (prefix defaults to the file's
-        stem). The piece itself is not indexed. Returns the records and what was found."""
+        8 s), "events" sounds that follow one another without silence, such as struck chords that ring (from each onset to
+        the next one or to where the level has fallen 36 dB, 0.25 s to max_seconds, default 6 s), "windows" stretches of
+        continuous material (max_seconds long, default 4 s, never overlapping, chosen to differ most in level and
+        brightness). Candidates are ranked by level, up to max_sounds. Of hits, notes and phrases that are alike (length and
+        brightness within 15%, and not confidently pitched half a semitone or more apart) only the `alike_kept` loudest
+        are kept, and `left_out_alike` counts the others met on the way; events and windows are all kept. A centroid band
+        (Hz, measured on the first 100 ms, for windows on all of it) keeps only hits of a certain brightness, so shouts can be told from thumps.
+        Each cut gets 2 ms fades (10 ms at the end of events and windows, which still sound there), peak normalisation and a name "<prefix> <mode><n>" (prefix defaults to the file's
+        stem), or "<name_base> <n>" when name_base is given. `description`, `category` and `label_source` go onto every
+        record as in import_audio. The piece itself is not indexed. Returns the records and what was found."""
         import soundfile as sf
 
         from . import analysis as an
@@ -548,7 +644,7 @@ class Library:
         path = os.path.expanduser(path)
         x, sr = sf.read(path, dtype="float32", always_2d=True)
         m = x.mean(axis=1).astype(np.float64)
-        limit_s = max_seconds or {"hits": 2.0, "notes": 4.0, "phrases": 8.0}[mode]
+        limit_s = max_seconds or {"hits": 2.0, "notes": 4.0, "phrases": 8.0, "events": 6.0, "windows": 4.0}[mode]
         label = prefix or os.path.splitext(os.path.basename(path))[0][:12]
         cands: list[tuple[int, int]] = []
         if mode == "hits":
@@ -562,13 +658,17 @@ class Library:
                 end = min(nxt, o + int(limit_s * sr), len(m))
                 seg_lev = lev[o // win: end // win]
                 if len(seg_lev):
-                    peak = float(seg_lev.max())
-                    below = np.nonzero(seg_lev < peak - 36.0)[0]
+                    top = int(np.argmax(seg_lev))        # the onset's own frame can still be near silence: the fall counts from the peak
+                    below = np.nonzero(seg_lev[top:] < seg_lev[top] - 36.0)[0]
                     if len(below):
-                        end = min(end, o + int(below[0]) * win + win)
+                        end = min(end, o + (top + int(below[0]) + 1) * win)
                 a = max(0, o - int(0.002 * sr))
                 if end - a >= int(0.03 * sr):
                     cands.append((a, end))
+        elif mode == "events":
+            cands = _event_spans(m, int(sr), limit_s)
+        elif mode == "windows":
+            cands = _window_spans(len(m), int(sr), limit_s)
         else:
             min_s = 0.3 if mode == "notes" else 0.5
             win, lev = an.frame_levels_db(m, sr, 10.0)
@@ -587,25 +687,30 @@ class Library:
         scored = []
         for a, b in cands:
             seg = m[a:b]
-            head = seg[: max(64, int(0.1 * sr))]
+            head = seg if mode == "windows" else seg[: max(64, int(0.1 * sr))]
             spec = np.abs(np.fft.rfft(head * np.hanning(len(head)))) ** 2
             cen = float((np.fft.rfftfreq(len(head), 1 / sr) * spec).sum() / (spec.sum() + 1e-18))
             scored.append({"start": a, "end": b, "peak_db": an.peak_db(seg), "rms_db": an.rms_db(seg), "seconds": (b - a) / sr, "centroid_hz": cen})
         scored.sort(key=lambda c: -(c["peak_db"] if mode == "hits" else c["rms_db"] + 2.0 * math.log10(c["seconds"] + 0.1)))
+        if mode == "windows":
+            scored = _most_different_first([c for c in scored if c["rms_db"] > -50.0])
         kept: list[dict[str, Any]] = []
+        left_out = 0
         for c in scored:
-            if c["peak_db"] < -30.0:
+            if c["peak_db"] < -30.0 and mode != "windows":
                 continue
             if (centroid_min_hz is not None and c["centroid_hz"] < centroid_min_hz) or (centroid_max_hz is not None and c["centroid_hz"] > centroid_max_hz):
                 continue
-            distinct = all(abs(math.log(c["seconds"] / k["seconds"])) > 0.15 or abs(math.log((c["centroid_hz"] + 50) / (k["centroid_hz"] + 50))) > 0.15 for k in kept)
-            if distinct:
-                kept.append(c)
+            if mode not in ("events", "windows") and sum(_alike(c, k, m, int(sr)) for k in kept) >= alike_kept:
+                left_out += 1
+                continue
+            kept.append(c)
             if len(kept) >= max_sounds:
                 break
         kept.sort(key=lambda c: c["start"])
         f = max(1, int(sr * 0.002))
         ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
+        tail = np.linspace(1.0, 0.0, max(1, int(sr * 0.01)), dtype=np.float32) if mode in ("events", "windows") else ramp[::-1]
         records = []
         for n, c in enumerate(kept, 1):
             seg = np.array(x[c["start"]: c["end"]], dtype=np.float32, copy=True)
@@ -613,18 +718,26 @@ class Library:
             if peak > 0:
                 seg *= 10 ** (normalize_dbfs / 20.0) / peak
             seg[:f] *= ramp[:, None]
-            seg[-f:] *= ramp[::-1][:, None]
-            name = f"{label} {mode[:-1] if mode != 'hits' else 'hit'}{n}"
+            seg[-len(tail):] *= tail[:, None]
+            name = f"{name_base} {n}" if name_base else f"{label} {mode[:-1]}{n}"
             rec = self.import_audio(seg, int(sr), name, {"original": path, "origin": origin, "extracted": {"mode": mode, "start_s": round(c["start"] / sr, 3), "seconds": round(c["seconds"], 3)}},
-                                    tags=list(tags or []) + ["extracted"], save=False)
+                                    tags=list(tags or []) + ["extracted"], save=False, description=description, category=category, label_source=label_source)
             records.append(rec)
         self.save()
-        return {"source": path, "mode": mode, "candidates": len(scored), "kept": len(records), "records": records,
+        return {"source": path, "mode": mode, "candidates": len(scored), "kept": len(records), "left_out_alike": left_out, "records": records,
                 "cuts": [{"start_s": round(c["start"] / sr, 3), "seconds": round(c["seconds"], 3), "peak_dbfs": round(c["peak_db"], 1), "centroid_hz": round(c["centroid_hz"])} for c in kept]}
 
-    def note_upload(self, slot: int, pcm: bytes, samplerate: int, channels: int, name: str, source_path: str | None) -> dict[str, Any]:
-        rec = self.add_pcm(f"slot-{slot:03d}", pcm, samplerate, channels, name, slot,
-                           {"kind": "upload", "path": self._cache_pcm(slot, pcm), "wav": source_path, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    def note_upload(self, slot: int, pcm: bytes, samplerate: int, channels: int, name: str, source_path: str | None,
+                    source_record: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Index what was just written to a device slot. With `source_record`, the library record the audio came from, the
+        slot's record keeps its description, category and label_source, tags and origin."""
+        src = source_record or {}
+        source = {"kind": "upload", "path": self._cache_pcm(slot, pcm), "wav": source_path, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if source_record is not None:
+            self.records.pop(f"slot-{slot:03d}", None)       # the tags of the sound that was in the slot before do not carry over
+            source["origin"] = (src.get("source") or {}).get("origin")
+        rec = self.add_pcm(f"slot-{slot:03d}", pcm, samplerate, channels, name, slot, source, user_tags=src.get("user_tags"),
+                           description=src.get("description"), category=src.get("category"), label_source=src.get("label_source"))
         self.save()
         return rec
 
@@ -724,7 +837,7 @@ class Library:
                 continue
             labs = set(rec.get("labels", [])) | set(rec.get("user_tags", []))
             score = 0.0
-            text = f"{rec.get('name') or ''} {rec.get('auto_name') or ''} {rec.get('character') or ''} {' '.join(labs)}".lower()
+            text = f"{rec.get('name') or ''} {rec.get('auto_name') or ''} {rec.get('character') or ''} {' '.join(labs)} {rec.get('description') or ''}".lower()
             for w in words:
                 if w in text:
                     score += 2.0 if w in (rec.get("name") or "").lower() else 1.0
@@ -737,13 +850,14 @@ class Library:
     @staticmethod
     def row(rec: dict[str, Any]) -> dict[str, Any]:
         f = rec.get("features", {})
+        described = {"description": rec["description"][:80]} if rec.get("description") else {}
         return {"id": rec["id"], "slot": rec.get("slot"), "name": rec.get("name"), "auto_name": rec.get("auto_name"), "character": rec.get("character"),
                 "category": rec.get("category"), "label_source": rec.get("label_source"),
                 "labels": [l for l in rec.get("labels", []) if l != rec.get("category")], "tags": rec.get("user_tags", []),
                 "seconds": f.get("seconds"), "stereo": f.get("stereo"), "samplerate": rec.get("samplerate"),
                 "pitch": (f"{f.get('pitch_class')}{'' if f.get('midi_note') is None else int(round(f['midi_note'])) // 12 - 1} ({f.get('f0_hz')} Hz)" if f.get("pitch_confidence", 0) > 0.5 else None),
                 "root_note_device": (rec.get("device") or {}).get("sound.rootnote"), "attack_ms": f.get("attack_ms"), "decay_ms": f.get("decay_ms"),
-                "centroid_hz": f.get("centroid_hz")}
+                "centroid_hz": f.get("centroid_hz"), **described}
 
     def status(self) -> dict[str, Any]:
         on_dev = sum(1 for r in self.records.values() if r.get("slot") is not None)

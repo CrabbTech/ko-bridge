@@ -1,8 +1,9 @@
-"""Google Gemini 3.1 Pro and Lyria 3.5 for ko-bridge: the cloud "producer" layer.
+"""Google Gemini 3.1 Pro and Lyria 4 for ko-bridge: the cloud "producer" layer.
 
-- `generate_lyria_stem`: an instrumental loop from Lyria 3.5 (`lyria-3.5`, WAV through `response_format`) saved as a
-  WAV for chopping. Nothing stands in for it: without a key, without the `gemini` extra, or on a failed request it
-  raises, because the library rule is real samples only (no synthesized audio, ever).
+- `request_lyria`: one paid request to Lyria 4 (`lyria-4`, WAV through `response_format`), decoded, counted in the spend
+  ledger and held to the daily limit. `generate_lyria_stem` saves an instrumental loop from it as a WAV for chopping;
+  `sampling.generate_sounds` cuts library sounds from it. Nothing stands in for it: without a key, without the `gemini`
+  extra, or on a failed request it raises, because the library rule is real samples only (no synthesized audio, ever).
 - `compile_beat_with_gemini`: a natural-language beat prompt compiled into a `GeminiBeatPlan` by `gemini-3.1-pro-preview`
   (structured JSON), then into a `ProjectSpec` by `plan_to_project_spec` with MPC swing, a lazy snare pocket, DJ Screw
   double-ups and slew-compensated fader lanes. Without a key the deterministic `compile_heuristic_beat_plan` runs and the
@@ -45,9 +46,13 @@ from .project import (
 )
 
 GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
-# Lyria 3.5 has been the stable music model since 2026-09-03 and is the only one that returns WAV (response_format);
-# lyria-3-clip-preview and lyria-3-pro-preview are legacy 30 s MP3 clips. All of them sing unless the prompt says not to.
-LYRIA_MODEL = "lyria-3.5"
+# Lyria 4 as observed on 2026-12-24 with google-genai 2.31.0: it needs API version v1beta, returns 48 kHz stereo 16-bit WAV (response_format)
+# in 16 to 19 s, and decides the length itself (38 to 89 s came back; length can only be asked for in the prompt). It sings unless the
+# prompt says not to, and its own description of a piece is not evidence of what the audio holds.
+LYRIA_MODEL = "lyria-4"
+LYRIA_API_VERSION = "v1beta"
+# US dollars per request, from Google's Lyria 4 model page as read on 2026-12-24, which also says refused requests are not billed.
+LYRIA_PRICE_USD = 0.10
 HEURISTIC_COMPILER = "heuristic-chop-screw-compiler"
 DSP_CRITIC = "dsp-spectral-critic"
 NO_KEY_NOTE = "no model used: GEMINI_API_KEY is not set (config.load_secrets reads ~/Music/ko-bridge/secrets.env), so this is the deterministic path"
@@ -141,6 +146,14 @@ class LyriaError(RuntimeError):
     """Lyria took the request but gave no usable audio (a failed interaction, a filtered prompt, an unreadable payload)."""
 
 
+class LyriaRefused(LyriaError):
+    """Google refused the prompt; `code` is the reason in the error body, such as "recitation"."""
+
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.code = code
+
+
 def _api_key(api_key: str | None = None) -> str | None:
     if api_key:
         return api_key
@@ -155,16 +168,21 @@ def _scrub(text: str, api_key: str | None = None) -> str:
     return text
 
 
-def _get_client(api_key: str | None = None):
-    """A google-genai client, or GeminiUnavailable saying exactly what is missing (never None)."""
+def _get_client(api_key: str | None = None, api_version: str | None = None, timeout_s: float | None = None):
+    """A google-genai client, or GeminiUnavailable saying exactly what is missing (never None). `api_version` and
+    `timeout_s` go in as HTTP options; without them the client has the SDK's defaults."""
     key = _api_key(api_key)
     if not key:
         raise GeminiUnavailable("no GEMINI_API_KEY: put GEMINI_API_KEY=... in ~/Music/ko-bridge/secrets.env (never in the repo) or export it")
     try:
         from google import genai
+        from google.genai import types
     except ImportError as e:
         raise GeminiUnavailable("the google-genai package is not installed: uv sync --extra gemini") from e
-    return genai.Client(api_key=key)
+    if api_version is None and timeout_s is None:
+        return genai.Client(api_key=key)
+    timeout_ms = None if timeout_s is None else int(timeout_s * 1000)
+    return genai.Client(api_key=key, http_options=types.HttpOptions(api_version=api_version, timeout=timeout_ms))
 
 
 def _optional_client(api_key: str | None = None):
@@ -174,7 +192,71 @@ def _optional_client(api_key: str | None = None):
     return _get_client(api_key)
 
 
-# --------------------------------------------------------------------------- 1. Lyria 3.5 Stem Generator
+# --------------------------------------------------------------------------- 1. Lyria 4: Music Requests and the Stem Generator
+
+def _refusal_code(e: Exception) -> str | None:
+    """The word in a 400 answer's error body that says why Google refused the prompt ("recitation"), or None for any other error."""
+    if (getattr(e, "status_code", None) or getattr(e, "code", None)) != 400:
+        return None
+    body = getattr(e, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and code else None
+
+
+def _refusal_message(code: str, e: Exception) -> str:
+    text = (f"Google refused the prompt (400, code {code!r}: {e.body.get('error', e.body).get('message', 'no message')}). "
+            "Refused requests are not billed, according to Google's pricing page.")
+    if code == "recitation":
+        text += (" Requests for isolated single hits of common instruments (kick, silence, snare, silence, ...) have been refused this way; "
+                 "asking for a sparse solo performance works.")
+    return text
+
+
+def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 300.0, client=None, purpose: str = "music") -> dict[str, Any]:
+    """Send `prompt` to Lyria exactly as given and return the decoded piece: `audio` (float32 frames x channels), `samplerate`, `mime_type`,
+    `interaction_id`, `text` (the model's own description), `model` and `cost_usd`.
+
+    One paid request. config.check_spend_limit runs before it and config.record_spend after it: the price when Google answered with an
+    interaction (also an unusable one) or when the wait timed out, because either may be billed; 0 for a refusal or an HTTP error. Raises
+    GeminiUnavailable (no key or no package), SpendLimitReached, LyriaRefused (the prompt was refused) or LyriaError (any other failure, a
+    status other than completed, no audio, undecodable audio)."""
+    client = client or _get_client(api_key, api_version=LYRIA_API_VERSION, timeout_s=timeout_s)
+    C.check_spend_limit(LYRIA_PRICE_USD)
+
+    def spent(usd: float, **detail) -> None:
+        C.record_spend("lyria", LYRIA_MODEL, usd, {"for": purpose, **detail})
+
+    try:
+        interaction = client.interactions.create(model=LYRIA_MODEL, input=prompt, response_format={"type": "audio", "mime_type": "audio/wav"})
+    except Exception as e:   # the SDK's own errors (status errors, timeouts): report them, never substitute audio
+        code = _refusal_code(e)
+        if code:
+            spent(0.0, refused=code)
+            raise LyriaRefused(_scrub(_refusal_message(code, e), api_key), code) from e
+        spent(LYRIA_PRICE_USD if "timeout" in type(e).__name__.lower() else 0.0, failed=type(e).__name__)
+        raise LyriaError(_scrub(f"Lyria request failed: {type(e).__name__}: {e}", api_key)) from e
+    interaction_id = getattr(interaction, "id", None)
+    spent(LYRIA_PRICE_USD, interaction_id=interaction_id)
+    status = getattr(interaction, "status", None)
+    if status not in (None, "completed"):
+        raise LyriaError(_scrub(f"Lyria interaction {interaction_id or '?'} ended with status {status!r}: {getattr(interaction, 'errors', None)}", api_key))
+    text = str(getattr(interaction, "output_text", "") or "")
+    audio = _audio_block(interaction)
+    if audio is None:
+        raise LyriaError(_scrub(f"Lyria returned no audio block (status {status!r}; text {text[:200]!r})", api_key))
+    mime_type = getattr(audio, "mime_type", None)
+    try:
+        data, sr = sf.read(io.BytesIO(_audio_bytes(audio)), dtype="float32", always_2d=True)
+    except LyriaError:
+        raise
+    except Exception as e:
+        raise LyriaError(_scrub(f"Lyria audio ({mime_type or '?'}) could not be decoded: {type(e).__name__}: {e}", api_key)) from e
+    if not len(data):
+        raise LyriaError(f"Lyria returned an empty audio file (interaction {interaction_id or '?'})")
+    return {"audio": data, "samplerate": int(sr), "mime_type": mime_type, "interaction_id": interaction_id, "text": text,
+            "model": LYRIA_MODEL, "cost_usd": LYRIA_PRICE_USD}
+
 
 def generate_lyria_stem(
     prompt: str,
@@ -186,47 +268,28 @@ def generate_lyria_stem(
     trim_to_bars: bool = True,
     timeout_s: float = 300.0,
 ) -> dict[str, Any]:
-    """Generate a loop with Lyria 3.5 and save it as a 16-bit WAV. A paid call (about $0.08 a clip).
+    """Generate a loop with Lyria 4 and save it as a 16-bit WAV. A paid call (LYRIA_PRICE_USD), counted by request_lyria.
 
     Lyria sings by default and the prompt text is the only control, so the request says "Instrumental only, no vocals"
-    unless `instrumental` is off; it also asks for `bars` bars at `bpm` and a short piece, and for WAV output
-    (`response_format={"type": "audio"}`, lyria-3.5 only; the legacy clip models return MP3, which is decoded too). The
+    unless `instrumental` is off, and it asks for `bars` bars at `bpm`. Pieces last from about 40 seconds to minutes: the
     whole generation is kept at `<stem>-full.wav`; `wav_path` holds the first `bars` bars from the first onset when
-    `trim_to_bars` is set, which is what the chopper wants. Raises GeminiUnavailable (no key or no package) or
-    LyriaError (failed or empty interaction, undecodable audio): there is no synthesized stand-in.
+    `trim_to_bars` is set, which is what the chopper wants. Raises what request_lyria raises (GeminiUnavailable,
+    SpendLimitReached, LyriaError): there is no synthesized stand-in.
     """
-    client = _get_client(api_key)
     bar_s = 240.0 / float(bpm)
     loop_s = int(bars) * bar_s
     parts = [prompt.strip().rstrip(".")]
     if instrumental:
         parts.append("Instrumental only, no vocals")
-    parts.append(f"Tempo {bpm:g} BPM in 4/4, a {int(bars)}-bar loop of about {loop_s:.0f} seconds that starts on the downbeat; "
-                 "keep the whole piece short, around 20 seconds. Crisp transients for sampler chopping, no heavy limiting")
+    parts.append(f"Tempo {bpm:g} BPM in 4/4, a {int(bars)}-bar loop of about {loop_s:.0f} seconds that repeats and starts on the downbeat. "
+                 "Crisp transients for sampler chopping, no heavy limiting")
     full_prompt = ". ".join(parts) + "."
+    piece = request_lyria(full_prompt, api_key=api_key, timeout_s=timeout_s, purpose="stem")
+    data, sr = piece["audio"], piece["samplerate"]
     if out_wav_path is None:
         out_wav_path = C.file_path("library", "wav", f"{C.new_id('lyria-stem')}.wav")
     out_wav_path = os.path.expanduser(out_wav_path)
     os.makedirs(os.path.dirname(out_wav_path) or ".", exist_ok=True)
-
-    body = {"model": LYRIA_MODEL, "input": full_prompt, "response_format": {"type": "audio"}}
-    try:
-        interaction = client.interactions.create(timeout=timeout_s, **body)
-    except Exception as e:   # the SDK's own errors (APIError, httpx timeouts): report them, never substitute audio
-        raise LyriaError(_scrub(f"Lyria request failed: {type(e).__name__}: {e}", api_key)) from e
-    status = getattr(interaction, "status", None)
-    if status not in (None, "completed"):
-        raise LyriaError(_scrub(f"Lyria interaction {getattr(interaction, 'id', '?')} ended with status {status!r}: {getattr(interaction, 'errors', None)}", api_key))
-    audio = _audio_block(interaction)
-    if audio is None:
-        text = str(getattr(interaction, "output_text", "") or "")[:200]
-        raise LyriaError(_scrub(f"Lyria returned no audio block (status {status!r}; text {text!r})", api_key))
-    raw = _audio_bytes(audio)
-    try:
-        data, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-    except Exception as e:
-        raise LyriaError(f"Lyria audio ({getattr(audio, 'mime_type', '?')}, {len(raw)} B) could not be decoded: {e}") from e
-    sr = int(sr)
     full_path = (out_wav_path[:-4] if out_wav_path.endswith(".wav") else out_wav_path) + "-full.wav"
     sf.write(full_path, data, sr, subtype="PCM_16")
     loop, first_onset_s = (_first_bars(data, sr, loop_s) if trim_to_bars else (data, 0.0))
@@ -236,15 +299,16 @@ def generate_lyria_stem(
         "full_wav_path": full_path,
         "source": LYRIA_MODEL,
         "model": LYRIA_MODEL,
-        "interaction_id": getattr(interaction, "id", None),   # Google's opaque trace id for the billing record; no field here carries the key
+        "interaction_id": piece["interaction_id"],   # Google's opaque trace id for the billing record; no field here carries the key
         "prompt": full_prompt,
-        "mime_type": getattr(audio, "mime_type", None),
+        "mime_type": piece["mime_type"],
         "samplerate": sr,
         "channels": int(data.shape[1]),
         "generated_seconds": round(len(data) / sr, 3),
         "seconds": round(len(loop) / sr, 3),
         "trimmed_from_s": round(first_onset_s, 3) if trim_to_bars else None,
-        "text": str(getattr(interaction, "output_text", "") or "")[:500] or None,
+        "text": piece["text"][:500] or None,
+        "cost_usd": piece["cost_usd"],
     }
 
 
