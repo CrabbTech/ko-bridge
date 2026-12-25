@@ -1337,10 +1337,18 @@ def rebuild_library(backup: str | None = None) -> dict[str, Any]:
 @mcp.tool(annotations=RW_GOOGLE)
 def generate_sounds(brief: str, kind: S.SoundKind, max_sounds: Annotated[int, Param(ge=1, le=S.MAX_SOUNDS)] = 12, name: str | None = None,
                     bpm: Bpm | None = None, bars: Bars | None = None, key: str | None = None, seconds: Annotated[float | None, Param(gt=0)] = None,
-                    vocals: bool = False, verbatim: bool = False, wait: bool | None = None) -> dict[str, Any]:
-    """Make any sound you can describe, for when the library has nothing that fits: Google's Lyria 4 makes a piece from `brief`, which is cut by `kind` into sounds for the library, or for kind "loop" into WAVs for chop_sample (get_guide("sampling")). Each call costs about $0.10 and counts toward the human's daily limit. Nothing is sent to the device; it runs as a job of about 30 s."""
+                    vocals: bool = False, verbatim: bool = False, from_piece: str | None = None, edit: S.Edit | None = None, like: str | None = None,
+                    wait: bool | None = None) -> dict[str, Any]:
+    """Make any sound you can describe, for when the library has nothing that fits: Google's Lyria 4 makes a piece from `brief`, which is cut by `kind` into sounds for the library, or for kind "loop" into WAVs for chop_sample; each call costs about $0.10, counts toward the human's daily limit, runs as a job of about 30 s and sends nothing to the device. `from_piece` (the interaction_id of an earlier result) with `edit` asks for the instrument that `brief` names to be isolated in or removed from that piece, or for the part it describes to be added, which Google refuses more often than not. `like` (a library sound's id, a take id, or the path of a WAV or MP3; 3 to 307 s, no voice) is uploaded to Google as a reference whose tempo, feel and sound the new piece follows: see get_guide("sampling")."""
+    clip = None
+    if like:
+        clip = EMB.resolve_reference(like).get("path")
+        if not clip or clip.endswith(".pcm"):        # words, or a device slot, whose audio is kept here as raw samples
+            raise ValueError(f"like={like!r} names no WAV or MP3: give a library sound that has a file (not a device slot), a take id or a path")
+
     def work(_job: Job | None) -> dict[str, Any]:
-        return S.generate_sounds(brief, kind, max_sounds=max_sounds, name=name, bpm=bpm, bars=bars, key=key, seconds=seconds, vocals=vocals, verbatim=verbatim)
+        return S.generate_sounds(brief, kind, max_sounds=max_sounds, name=name, bpm=bpm, bars=bars, key=key, seconds=seconds, vocals=vocals, verbatim=verbatim,
+                                 from_piece=from_piece, edit=edit, like=clip)
     return _run_or_job("generate_sounds", kind, 30.0, wait, work)
 
 

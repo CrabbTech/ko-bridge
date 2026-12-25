@@ -2,10 +2,12 @@
 
 `generate_sounds` sends one paid request (gemini_producer.request_lyria: the daily limit is checked before it, the spend
 recorded after it), keeps the whole piece as a WAV under library/wav, measures it, cuts it by `kind` and indexes every cut
-as a library record. Nothing here reaches the device: load_sound, assign_pads and chop_sample take it from the library.
+as a library record. The request can also edit an earlier piece (isolate, remove or add one part) or follow a clip. Nothing
+here reaches the device: load_sound, assign_pads and chop_sample take it from the library.
 """
 from __future__ import annotations
 
+import os
 import re
 import threading
 import unicodedata
@@ -23,6 +25,7 @@ from . import library as L
 from . import loops
 
 SoundKind = Literal["notes", "phrases", "hits", "loop", "texture"]
+Edit = Literal["isolate", "remove", "add"]
 OPENING = "Not a song: "
 # What the prompt asks for, by kind. {bars} and {bpm} are filled in for "loop". "hits" asks for a performance on purpose:
 # requests for isolated single strokes, one after another, were refused as recitation (2026-12-24).
@@ -37,6 +40,18 @@ KEY_SENTENCE = "In {key}."
 TEMPO_SENTENCE = "Tempo {bpm} BPM."
 INSTRUMENTAL_SENTENCE = "Instrumental only, no vocals."
 LENGTH_SENTENCE = "About {seconds} seconds."
+LOOP_TEMPO = " at {bpm} BPM"     # left out of the loop's sentence when a reference clip sets the tempo
+LIKE_OPENING = "Using the tempo, the feel and the sound of this reference, "
+# Close to the wording that was accepted on 2026-12-24, which named the other instruments of the piece: they are not known here, so
+# they are "everything else".
+EDIT_PROMPTS = {
+    "isolate": "Isolate the {part} stem: return only the {part} of this track, exactly as it is played, on the same timeline, with everything else removed.",
+    "remove": "Remove the {part} stem: take the {part} out of this track for its whole length and keep everything else exactly as it is, on the same timeline.",
+    "add": "Add one stem: {part}. Keep everything else exactly as it is, on the same timeline, and add nothing else.",
+}
+DRUMS = re.compile(r"\b(drums?|kit|percussion|hi-?hats?|hats?|snares?|kicks?|cymbals?|toms?)\b", re.I)
+CLIP_SECONDS = (3.0, 307.0)      # what Google's guide allows for a reference
+WIDE_DB = -1.5                   # a piece that loses more than this in mono gets a note
 
 ALIKE_KEPT = {"notes": 2, "phrases": 2, "hits": 3}   # takes of the same sound worth having; textures are not compared
 LOOPS_SAVED = 3
@@ -79,8 +94,34 @@ From an idea to a pad:
 6. load_sound(id) puts one in a free slot of the device; assign_pads(project, pads) places that slot on a pad.
 7. play_notes to hear it on the instrument; write_pattern to use it. For a loop: chop_sample(wav_path=<a path in loops>).
 
+Stems: one part of a piece that was already made. Every result carries an `interaction_id`: give it as from_piece, with edit
+and any kind, to work on that piece again. Documented: one stem for each request, and pieces stay editable for 55 days. What was
+measured below was not judged by ear, and all of it is from one 45 s groove of drums, bass guitar and electric piano on 2026-12-24.
+- Google refuses most stem requests, as "recitation": of 20 edits of a piece 15 were refused and 5 accepted. No rule was found. Of four wordings that asked
+  for the bass alone one was accepted, twice, and the same words were refused on a third try. So expect a refusal, try other
+  words (verbatim=True sends yours), and do not build a plan on a stem. A refused request costs nothing, according to Google.
+- edit="isolate", brief="bass guitar": that instrument alone. The accepted bass and the electric piano came back alone, in time
+  with the piece, the bass about as loud as the whole piece. The accepted wording named what to take away: "Isolate the bass stem:
+  return only the bass guitar of this track, exactly as it is played, on the same timeline, with the drums, the electric piano and
+  everything else removed."
+- edit="remove", brief="bass guitar": the piece without it. Accepted the one time it was asked: the rest stayed in place but was
+  rendered anew, so the piece minus a stem is not the same audio as the rest.
+- edit="add", brief="a warm electric bass guitar line that locks to the kick drum": the piece with one more part. Accepted
+  once: the drums were kept, but little was added in the low end, so check that the new part can be heard.
+Drums alone do not work so far: seven wordings that would have left only the drums of a piece were refused, one of them the
+removal of the last other instrument. Generate drums on their own, as a new piece with kind="hits" or "loop". bpm, bars, key, seconds and vocals belong to new pieces and are errors with edit.
+Stems can be wide: the electric piano lost 3.7 dB when summed to mono. `mono_loss_db` says it for every piece, and load_sound
+with mono=False keeps the width.
+
+References: like=<the id of a library sound that is not a device slot, a take id, or the path of a WAV or MP3> makes a new
+piece that follows a clip. The clip is uploaded to Google. Documented: 3 to 307 seconds, purely instrumental (a detected voice is refused), about 30 seconds of
+it are listened to for style, and a piece made this way can be edited only until the clip expires at Google, after 48 hours.
+Measured once, on 2026-12-24: a new piece came back at about 89 BPM for a clip at 90. Refused, each tried once: a solo drum break in
+the style of a groove, and isolating a stem of an uploaded clip. like and from_piece do not go together.
+
 What it costs. About ${GP.LYRIA_PRICE_USD:.2f} for each request, whatever comes back. Every result says cost_usd and spend_today_usd. A daily limit
-stops the next request before it is sent; only the human can raise it, in config.json. One good brief beats five vague ones.
+stops the next request before it is sent; only the human can raise it, in config.json. An edit is one more request at the same price.
+One good brief beats five vague ones.
 
 What gets refused. Google refuses prompts that come too close to existing recordings (code "recitation"), and has refused
 requests for isolated single drum strokes one by one. Ask for a sparse solo performance instead and let kind="hits" cut
@@ -95,12 +136,17 @@ Neither knows whether a sound is good. The human's ears outrank both: play it to
 
 
 def build_prompt(brief: str, kind: SoundKind, bpm: float | None = None, bars: int | None = None, key: str | None = None,
-                 seconds: float | None = None, vocals: bool = False, verbatim: bool = False) -> str:
-    """The text sent to the model: the brief framed by the sentences above, or the brief alone when verbatim."""
+                 seconds: float | None = None, vocals: bool = False, verbatim: bool = False, edit: Edit | None = None, like: bool = False) -> str:
+    """The text sent to the model: the brief framed by the sentences above, or the brief alone when verbatim. With `edit` the brief names or
+    describes the part and nothing else enters; with `like` the prompt speaks of the reference clip sent beside it."""
     if verbatim:
         return brief
     brief = brief.strip()
-    parts = [OPENING + brief + ("" if brief[-1:] in ".!?" else "."), SENTENCES[kind].format(bars=bars, bpm=f"{bpm or 0:g}")]
+    if edit:
+        return EDIT_PROMPTS[edit].format(part=_part(brief, edit))
+    sentence = SENTENCES[kind] if bpm or not like else SENTENCES[kind].replace(LOOP_TEMPO, "")
+    opening = LIKE_OPENING + OPENING[0].lower() + OPENING[1:] if like else OPENING
+    parts = [opening + brief + ("" if brief[-1:] in ".!?" else "."), sentence.format(bars=bars, bpm=f"{bpm or 0:g}")]
     if key:
         parts.append(KEY_SENTENCE.format(key=key.strip().rstrip(".")))
     if bpm and kind != "loop":
@@ -110,6 +156,46 @@ def build_prompt(brief: str, kind: SoundKind, bpm: float | None = None, bars: in
     if seconds:
         parts.append(LENGTH_SENTENCE.format(seconds=f"{seconds:g}"))
     return " ".join(parts)
+
+
+def _part(brief: str, edit: Edit) -> str:
+    """The brief as it stands inside an edit's sentence: no full stop, and no article before the name of an instrument."""
+    part = brief.strip().rstrip(".!? ")
+    return part if edit == "add" else re.sub(r"^(the|an?)\s+", "", part, flags=re.I)
+
+
+def _described(brief: str, edit: Edit | None, verbatim: bool) -> tuple[str, str]:
+    """The description of the cuts in the library, and what they are named after when no name is given. What is left when an
+    instrument is removed is not that instrument, and a piece with a part added is more than the part."""
+    if verbatim or edit not in ("remove", "add"):
+        return brief.strip(), brief
+    part = _part(brief, edit)
+    return (f"what is left of a piece without its {part}", f"no {part}") if edit == "remove" else (f"a piece with a part added: {part}", part)
+
+
+def _check_clip(path: str) -> str:
+    """The path of a reference clip that Google takes, or an error before anything is spent."""
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"no such reference clip: {path}")
+    if os.path.splitext(path)[1].lower() not in (".wav", ".mp3"):
+        raise ValueError(f"a reference clip must be a WAV or MP3 file, not {os.path.basename(path)!r}")
+    try:
+        info = sf.info(path)
+    except sf.LibsndfileError as e:
+        raise ValueError(f"the reference clip {os.path.basename(path)!r} cannot be read as audio: {e}") from e
+    low, high = CLIP_SECONDS
+    seconds = info.frames / info.samplerate
+    if not low <= seconds <= high:
+        raise ValueError(f"a reference clip must last {low:g} to {high:g} seconds, and {os.path.basename(path)!r} lasts {seconds:.1f}")
+    return path
+
+
+def _mono_loss(x: np.ndarray) -> dict[str, Any]:
+    """How much level the piece loses when its channels are summed to mono, with a note when that is a lot."""
+    loss = round(an.rms_db(an.mono(x)) - an.rms_db(x), 1) + 0.0
+    note = {"note": f"Summed to mono this piece loses {-loss:g} dB: loading its sounds with mono=False keeps their width and level."} if loss < WIDE_DB else {}
+    return {"mono_loss_db": loss, **note}
 
 
 def _name_base(text: str, fallback: str) -> str:
@@ -147,12 +233,12 @@ def _measure(x: np.ndarray, sr: int, kind: str, bpm: float | None) -> dict[str, 
     return out
 
 
-def _contradictions(measured: dict[str, Any], kind: str, candidates: int, bpm: float | None, seconds: float | None, verbatim: bool) -> list[str]:
-    """Where the measurements contradict the request. A verbatim prompt never asked for what the kind's sentence asks.
+def _contradictions(measured: dict[str, Any], kind: str, candidates: int, bpm: float | None, seconds: float | None, own_words: bool) -> list[str]:
+    """Where the measurements contradict the request. A verbatim prompt or an edit never asked for what the kind's sentence asks.
     The key is left out: its estimate is too often wrong to contradict anyone."""
     out = []
     gaps, quiet = measured["silence_gaps"], measured["share_under_minus_40_dbfs"] or 0.0
-    if not verbatim:
+    if not own_words:
         if kind in ("notes", "phrases") and gaps < candidates - 1:
             out.append(f"Silence was asked for after each sound, but {candidates} sounds have only {gaps} gaps of {GAP_MS:.0f} ms or more below "
                        f"{QUIET_DB:.0f} dBFS between them: they run into each other.")
@@ -190,13 +276,18 @@ def _sound_row(rec: dict[str, Any], cut: dict[str, Any], with_level: bool) -> di
 
 
 def generate_sounds(brief: str, kind: SoundKind, max_sounds: int = 12, name: str | None = None, bpm: float | None = None, bars: int | None = None,
-                    key: str | None = None, seconds: float | None = None, vocals: bool = False, verbatim: bool = False, client=None) -> dict[str, Any]:
+                    key: str | None = None, seconds: float | None = None, vocals: bool = False, verbatim: bool = False, from_piece: str | None = None,
+                    edit: Edit | None = None, like: str | None = None, client=None) -> dict[str, Any]:
     """Have Lyria 4 make a piece from `brief`, cut it by `kind` and index the cuts in the library. One paid request.
 
     `kind` decides the prompt's framing and the cutter: "notes" (on silence, or on onsets when the sounds ring into each
     other), "phrases", "hits", "texture" (windows), or "loop" (the best bar-aligned windows are saved beside the piece as WAVs, not records; `bpm`
     defaulting to the configured tempo and `bars` to 2). `verbatim` sends the brief alone. The piece is kept as a WAV and
-    is not a record. The result says what was measured and where that contradicts the request. Raises what
+    is not a record. The result says what was measured and where that contradicts the request.
+
+    `from_piece` (the interaction_id of an earlier result) with `edit` works on that piece: `brief` names the instrument to isolate or
+    remove, or describes the part to add, and `kind` only chooses the cutter. `like`, the path of a WAV or MP3, is uploaded as a
+    reference for a new piece; for kind "loop" the clip then sets the tempo unless `bpm` does. Raises what
     gemini_producer.request_lyria raises; after a refusal nothing is saved or indexed."""
     if kind not in get_args(SoundKind):
         raise ValueError(f"kind must be one of {', '.join(get_args(SoundKind))}, not {kind!r}")
@@ -207,28 +298,45 @@ def generate_sounds(brief: str, kind: SoundKind, max_sounds: int = 12, name: str
     for label, value in (("bpm", bpm), ("bars", bars), ("seconds", seconds)):
         if value is not None and not value > 0:
             raise ValueError(f"{label} must be above 0")
+    if edit and edit not in get_args(Edit):
+        raise ValueError(f"edit must be one of {', '.join(get_args(Edit))}, not {edit!r}")
+    if from_piece and like:
+        raise ValueError("like and from_piece cannot be combined: a request either edits an earlier piece or follows a reference clip")
+    if bool(from_piece) != bool(edit):
+        raise ValueError("from_piece (the interaction_id of an earlier result) and edit (isolate, remove or add) go together: give both or neither")
+    if edit:
+        given = [label for label, value in (("bpm", bpm), ("bars", bars), ("key", key), ("seconds", seconds), ("vocals", vocals)) if value]
+        if given:
+            raise ValueError(f"{', '.join(given)} cannot be given with edit: an edit keeps the timeline of the piece, and only brief says what changes")
+        if edit == "isolate" and not verbatim and DRUMS.search(brief):
+            raise ValueError("not sent: Google refused every request for the drums of a piece alone (seven wordings were tried on 2026-12-24). "
+                             "Generate a solo drum break as a new piece instead, with kind=\"hits\" or kind=\"loop\" and without from_piece; verbatim=True sends your own wording anyway.")
+    if like:
+        like = _check_clip(like)
     if kind == "loop":
         bars = int(bars or 2)
-        if bpm is None and not verbatim:
+        if bpm is None and not (verbatim or edit or like):
             bpm = float(C.Config.load().default_bpm)
-    prompt = build_prompt(brief, kind, bpm=bpm, bars=bars, key=key, seconds=seconds, vocals=vocals, verbatim=verbatim)
-    piece = GP.request_lyria(prompt, client=client, purpose=f"sounds:{kind}")
+    prompt = build_prompt(brief, kind, bpm=bpm, bars=bars, key=key, seconds=seconds, vocals=vocals, verbatim=verbatim, edit=edit, like=bool(like))
+    piece = GP.request_lyria(prompt, client=client, purpose=f"sounds:{kind}", previous_interaction_id=from_piece or None, reference=like or None)
     x, sr = piece["audio"], piece["samplerate"]
     path = C.file_path("library", "wav", f"{C.new_id('lyria')}-{uuid4().hex[:4]}.wav")
     sf.write(path, x, sr, subtype="PCM_16")
     try:
-        found = _cut(path, x, sr, kind, brief, name, max_sounds, bpm, bars, piece)
+        found = _cut(path, x, sr, kind, *_described(brief, edit, verbatim), name, max_sounds, bpm, bars, piece)
     except Exception as e:
         raise RuntimeError(f"the piece was made and paid for and is kept at {path}, but measuring or cutting it failed: {type(e).__name__}: {e}") from e
     measured = found.pop("measured")
     return {"piece": {"path": path, "seconds": round(len(x) / sr, 2), "samplerate": sr, "channels": int(x.shape[1])},
-            "model": piece["model"], "interaction_id": piece["interaction_id"], "prompt": prompt, "cost_usd": piece["cost_usd"],
+            "model": piece["model"], "interaction_id": piece["interaction_id"],
+            **{k: piece[k] for k in ("edit_of", "reference") if k in piece}, "prompt": prompt, "cost_usd": piece["cost_usd"],
             "spend_today_usd": round(C.spend_today(), 2), "model_description_claim": piece["text"][:300], "measured": measured,
-            "asked_vs_measured": _contradictions(measured, kind, found.get("cut", {}).get("candidates", 0), bpm, seconds, verbatim), **found}
+            **_mono_loss(x),
+            "asked_vs_measured": _contradictions(measured, kind, found.get("cut", {}).get("candidates", 0), bpm, seconds, verbatim or bool(edit)), **found}
 
 
-def _cut(path: str, x: np.ndarray, sr: int, kind: str, brief: str, name: str | None, max_sounds: int, bpm: float | None, bars: int | None,
-         piece: dict[str, Any]) -> dict[str, Any]:
+def _cut(path: str, x: np.ndarray, sr: int, kind: str, description: str, named_after: str, name: str | None, max_sounds: int, bpm: float | None,
+         bars: int | None, piece: dict[str, Any]) -> dict[str, Any]:
     """Measure the saved piece and cut it: `measured`, `sounds` and `next`, with `cut` (mode, candidates, kept, left_out_alike
     and, for cuts at onsets, how many of the candidates and of the kept were ended by the next one) or, for a loop, `loops`."""
     measured = _measure(x, sr, kind, bpm)
@@ -248,8 +356,8 @@ def _cut(path: str, x: np.ndarray, sr: int, kind: str, brief: str, name: str | N
     if kind == "notes" and measured["silence_gaps"] < measured["seconds"] / SECONDS_PER_GAP:
         mode = "events"
     with _INDEXING:
-        res = L.Library().extract_sounds(path, mode=mode, max_sounds=max_sounds, tags=["generated", kind], description=brief.strip(),
-                                         category=CATEGORY[kind], label_source="brief", name_base=_name_base(name or brief, CATEGORY[kind]),
+        res = L.Library().extract_sounds(path, mode=mode, max_sounds=max_sounds, tags=["generated", kind], description=description,
+                                         category=CATEGORY[kind], label_source="brief", name_base=_name_base(name or named_after, CATEGORY[kind]),
                                          alike_kept=ALIKE_KEPT.get(kind, 1),
                                          origin=f"{piece['model']}, interaction {piece['interaction_id']}, cut from {path}")
     with_level = len({cut["peak_dbfs"] for cut in res["cuts"]}) > 1        # a limited piece puts every cut at the same level

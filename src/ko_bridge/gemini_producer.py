@@ -137,36 +137,62 @@ def _refusal_code(e: Exception) -> str | None:
     return code if isinstance(code, str) and code else None
 
 
-def _refusal_message(code: str, e: Exception) -> str:
+def _refusal_message(code: str, e: Exception, edit: bool = False, reference: bool = False) -> str:
     text = (f"Google refused the prompt (400, code {code!r}: {e.body.get('error', e.body).get('message', 'no message')}). "
             "Refused requests are not billed, according to Google's pricing page.")
-    if code == "recitation":
+    if code == "recitation" and edit:
+        text += (" Most requests for one part of a piece have been refused this way (15 of 20 on 2026-12-24) and no rule was found: other words are a new "
+                 "try (verbatim=True sends yours; naming the instruments to take away was accepted twice and refused once). Requests for the drums of a "
+                 "piece alone have been refused in every wording tried: generate drums on their own, as a new piece.")
+    elif code == "recitation" and reference:
+        text += " A solo drum break in the style of a reference has been refused this way: generate drums on their own, without a reference."
+    elif code == "prohibited_content" and reference:
+        text += " The reference clip must be purely instrumental: one in which a voice is detected is refused."
+    elif code == "recitation":
         text += (" Requests for isolated single hits of common instruments (kick, silence, snare, silence, ...) have been refused this way; "
                  "asking for a sparse solo performance works.")
     return text
 
 
-def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 300.0, client=None, purpose: str = "music") -> dict[str, Any]:
+def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 300.0, client=None, purpose: str = "music",
+                  previous_interaction_id: str | None = None, reference: str | None = None) -> dict[str, Any]:
     """Send `prompt` to Lyria exactly as given and return the decoded piece: `audio` (float32 frames x channels), `samplerate`, `mime_type`,
     `interaction_id`, `text` (the model's own description), `model` and `cost_usd`.
 
+    With `previous_interaction_id` the prompt edits that earlier piece (`edit_of` in the result and the ledger). With `reference`, the path
+    of a WAV or MP3, the clip is uploaded to Google first and sent beside the prompt (`reference`, its base name, likewise). Not both.
+
     One paid request. config.check_spend_limit runs before it and config.record_spend after it: the price when Google answered with an
-    interaction (also an unusable one) or when the wait timed out, because either may be billed; 0 for a refusal or an HTTP error. Raises
-    GeminiUnavailable (no key or no package), SpendLimitReached, LyriaRefused (the prompt was refused) or LyriaError (any other failure, a
-    status other than completed, no audio, undecodable audio)."""
+    interaction (also an unusable one) or when the wait timed out, because either may be billed; 0 for a refusal, an HTTP error
+    or an upload that failed. Raises GeminiUnavailable (no key or no package), SpendLimitReached, LyriaRefused (the prompt was refused) or
+    LyriaError (any other failure, a status other than completed, no audio, undecodable audio)."""
+    if previous_interaction_id and reference:
+        raise ValueError("an edit of an earlier piece and a reference clip cannot be combined in one request: that has not been tried")
     client = client or _get_client(api_key, api_version=LYRIA_API_VERSION, timeout_s=timeout_s)
     C.check_spend_limit(LYRIA_PRICE_USD)
+    made_from = {**({"edit_of": previous_interaction_id} if previous_interaction_id else {}),
+                 **({"reference": os.path.basename(reference)} if reference else {})}
 
     def spent(usd: float, **detail) -> None:
-        C.record_spend("lyria", LYRIA_MODEL, usd, {"for": purpose, **detail})
+        C.record_spend("lyria", LYRIA_MODEL, usd, {"for": purpose, **made_from, **detail})
 
+    request: dict[str, Any] = {"model": LYRIA_MODEL, "input": prompt, "response_format": {"type": "audio", "mime_type": "audio/wav"}}
+    if previous_interaction_id:
+        request["previous_interaction_id"] = previous_interaction_id
+    if reference:
+        try:
+            clip = client.files.upload(file=reference)
+        except Exception as e:   # no music was asked for yet, so not even a timeout can be billed
+            spent(0.0, failed=type(e).__name__)
+            raise LyriaError(_scrub(f"the reference clip could not be uploaded, and no music was asked for: {type(e).__name__}: {e}", api_key)) from e
+        request["input"] = [{"type": "text", "text": prompt}, {"type": "audio", "uri": clip.uri, "mime_type": clip.mime_type}]
     try:
-        interaction = client.interactions.create(model=LYRIA_MODEL, input=prompt, response_format={"type": "audio", "mime_type": "audio/wav"})
+        interaction = client.interactions.create(**request)
     except Exception as e:   # the SDK's own errors (status errors, timeouts): report them, never substitute audio
         code = _refusal_code(e)
         if code:
             spent(0.0, refused=code)
-            raise LyriaRefused(_scrub(_refusal_message(code, e), api_key), code) from e
+            raise LyriaRefused(_scrub(_refusal_message(code, e, edit=bool(previous_interaction_id), reference=bool(reference)), api_key), code) from e
         spent(LYRIA_PRICE_USD if "timeout" in type(e).__name__.lower() else 0.0, failed=type(e).__name__)
         raise LyriaError(_scrub(f"Lyria request failed: {type(e).__name__}: {e}", api_key)) from e
     interaction_id = getattr(interaction, "id", None)
@@ -188,7 +214,7 @@ def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 30
     if not len(data):
         raise LyriaError(f"Lyria returned an empty audio file (interaction {interaction_id or '?'})")
     return {"audio": data, "samplerate": int(sr), "mime_type": mime_type, "interaction_id": interaction_id, "text": text,
-            "model": LYRIA_MODEL, "cost_usd": LYRIA_PRICE_USD}
+            "model": LYRIA_MODEL, "cost_usd": LYRIA_PRICE_USD, **made_from}
 
 
 def generate_lyria_stem(
