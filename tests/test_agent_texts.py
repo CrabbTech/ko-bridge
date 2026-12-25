@@ -12,7 +12,7 @@ from ko_bridge import embeddings as EMB
 from ko_bridge import knowledge, server as srv
 
 # Words that stand before a parenthesis in these texts and are no tools.
-NOT_TOOLS: set[str] = set()
+NOT_TOOLS = {"log2"}        # the arithmetic of a tempo by pitch, in the beats guide
 GONE = ("listen_to_take", "generate_lyria_chop_group", "compile_beat_with_gemini", "Lyria 3")
 OWNER = "b258f8614815e4157b9eab23d55ac5d0ff77a97ef4a63800089141225d560eee"       # SHA-256 of the owner's first name in small letters
 

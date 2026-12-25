@@ -45,7 +45,8 @@ sounds are whatever is sampled into it. Start with get_guide("quickstart") (from
 get_status. Sounds live in slots that all projects share (list_sounds); search_sounds finds them in the library on this
 computer, generate_sounds makes any sound you can describe (about $0.10 a request, under a daily limit), and load_sound
 puts one on the device. A project slot (1-9) holds pads, patterns, scenes, BPM and FX: describe_project reads it,
-write_project writes it from a spec, assign_pads and write_pattern are the short forms. Every project write saves the slot
+write_project writes it from a spec, assign_pads and write_pattern are the short forms.
+get_guide("beats") is the know-how for making a beat move. Every project write saves the slot
 as a checkpoint first, is read back, and is undone if it differs; restore_checkpoint makes the slot exactly what it was
 before the last write, briefly switching the device to another project if it is the active one. Checkpoints do not hold
 sounds: what a sound slot held is copied into the library before it is replaced or deleted. play_notes plays pads live;
@@ -149,7 +150,7 @@ Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
 PeakDbfs = Annotated[float | None, Param(le=0, description="peak-normalise to this dBFS; None keeps the level")]
-GuideTopic = Literal["quickstart", "device", "project", "library", "sampling", "listening", "human", "manual"]
+GuideTopic = Literal["quickstart", "beats", "device", "project", "library", "sampling", "listening", "human", "manual"]
 HumanStepTopic = Literal[tuple(sorted(knowledge.HUMAN_STEPS))]
 MidiClock = Literal["unknown", "off", "in", "out"]
 
@@ -385,7 +386,7 @@ def get_status() -> dict[str, Any]:
 
 @mcp.tool(annotations=RO)
 def get_guide(topic: GuideTopic = "quickstart", section: str | None = None) -> str:
-    """Reference: quickstart (from an idea to a beat, and what costs money), device (what was measured on a real EP-133), project (the write_project spec), library (finding sounds: measured features, meaning, examples; judging a take), sampling (generate_sounds: any sound from a description), listening (listen: when to ask a model that hears, and how far to believe it), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
+    """Reference: quickstart (from an idea to a beat, and what costs money), beats (how to make one move: drum grids by style, swing and feel, arrangement, what to check), device (what was measured on a real EP-133), project (the write_project spec), library (finding sounds: measured features, meaning, examples; judging a take), sampling (generate_sounds: any sound from a description), listening (listen: when to ask a model that hears, and how far to believe it), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
     return knowledge.guide(topic, section)
 
 
@@ -653,7 +654,7 @@ def _write_spec(ep: EP133, job: Job | None, project: int, spec: ProjectSpec, lab
 
 @mcp.tool(annotations=OVERWRITES)
 def write_project(project: Project, spec: Annotated[ProjectSpec, Param(description='the format of get_guide("project")')], reload: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot, about 13 s. What the spec does not name stays, no pattern is removed; `scene` changes scene 1 only, `scenes` replaces the whole list. A pad that is named is written whole: a field left out gets its default, not the value the pad had. The slot is checkpointed first (restore_checkpoint takes the write back), then written, read back and compared; when that differs the previous archive is put back and this raises. `changes` lists what the write did. get_guide("project") has the format and the rest of the result."""
+    """Write pads, patterns (events, or a drum `grid` with `swing` and `copy_of`: get_guide("beats")), fader lanes, scenes, BPM and FX into a project slot, about 13 s. What the spec does not name stays, no pattern is removed; `scene` changes scene 1 only, `scenes` replaces the whole list. A pad that is named is written whole: a field left out gets its default, not the value the pad had. The slot is checkpointed first (restore_checkpoint takes the write back), then written, read back and compared; when that differs the previous archive is put back and this raises. `changes` lists what the write did. get_guide("project") has the format and the rest of the result."""
     return _write(project, _spec(spec), "write", reload, wait)
 
 
@@ -668,7 +669,7 @@ def assign_pads(project: Project, pads: list[PadChange], keep_unset: bool = Fals
 
 @mcp.tool(annotations=OVERWRITES)
 def write_pattern(project: Project, pattern: PatternSpec, bpm: Bpm | None = None, set_scene: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write one group pattern (events by 16th step or tick, fader lanes) and, by default, point scene 1 at it for its group: the other groups of scene 1, every other scene, the song and the scene cursor stay as they are. play_pattern(scene=1) plays it wherever the cursor is; `scene_note` says where that is. set_scene=False leaves the scenes alone altogether; only a slot without any scene gets scene 1 from the pattern. bpm patches the project tempo."""
+    """Write one group pattern (events by 16th step or tick, a drum `grid` with `swing`, `copy_of` another, fader lanes: get_guide("beats")) and, by default, point scene 1 at it for its group: the other groups of scene 1, every other scene, the song and the scene cursor stay as they are. play_pattern(scene=1) plays it wherever the cursor is; `scene_note` says where that is. set_scene=False leaves the scenes alone altogether; only a slot without any scene gets scene 1 from the pattern. bpm patches the project tempo."""
     pattern = pattern if isinstance(pattern, PatternSpec) else PatternSpec.model_validate(pattern)
     spec = ProjectSpec(bpm=bpm, patterns=[pattern], scene=PJ.SceneSpec(patterns={pattern.group: pattern.number}) if set_scene else None)
     return _write(project, spec, f"{pattern.id}", True, wait, into_scene_one=set_scene)

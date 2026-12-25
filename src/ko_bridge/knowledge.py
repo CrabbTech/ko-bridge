@@ -18,6 +18,8 @@ MANUAL_MISSING = ("manual not found: Teenage Engineering's EP-133 K.O. II guide 
 
 QUICKSTART = f"""ko-bridge quickstart: from an idea to a beat on the EP-133.
 
+Making a beat? This page is the mechanics; get_guide("beats") is how to make it move.
+
 The K.O. II is a sampler: its sounds are whatever is sampled into it. Sounds live in slots 1-999 (128 MB) that all nine
 projects share; a project puts slots on its pads (groups A-D, 12 pads each) and plays the pads from patterns.
 
@@ -34,6 +36,7 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
 5. describe_project(n): what project n holds. Use one the human calls expendable (get_status: scratch_project); else ask.
 6. assign_pads(n, pads) puts slots on pads (with keep_unset=True it changes single fields), write_pattern(n, pattern) writes one group's pattern, and write_project(n, spec)
    writes everything in one go: pads, patterns, fader lanes, scenes, song, BPM, effects. get_guide("project") has the format.
+   Drums are quickest as a `grid`, one string per pad and bar, and a variation as `copy_of` another pattern.
    Each is a write of about 13 s, so for more than one change use write_project.
 7. Play it. play_notes plays pads live and records them (3.5 ms from note to sound). play_pattern(bpm=..., bars=4, scene=1)
    plays scene 1 under the Mac's clock, records it and grades the timing (hits land within about 4 ms of the grid); without
@@ -44,8 +47,9 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    model what it hears (get_guide("listening") says how far to believe it). The human's ears outrank them all: give them the WAV path of the take, or play it to them, and ask.
 
 Rules of thumb, measured on the device:
-- Put every event on a multiple of 4 ticks (a 16th step is 24). The Mac's clock ticks 24 times a beat, once every 4 ticks,
-  and the device has to guess anything between. Swing a 16th by 4 or 8 ticks; triplets are 8, 16 or 32 ticks apart.
+- Timing is yours to write, to the tick. A tick is 1/96 of a beat: 6.9 ms at 90 BPM, 3.7 at 170. Hits play where they are written
+  (measured 2026-12-25 at 90 and 170 BPM: a hat written 0 to 15 ticks after a kick came out that far after it, within 2.5 ms). A
+  pattern takes `swing`, and `shift` for a pad that sits a few ticks late or early.
 - A fader lane takes time to get there: a change is not complete after 60 ms and is complete after 200. Place it about half
   a step ahead of the hit it should shape, a whole step above 120 BPM. A filter wobble faster than eighth notes flattens out.
 - For a breakbeat or a loop use chop_sample: one sample slot, up to 12 pads that each play a part of it. Chop it and play the
@@ -142,7 +146,11 @@ PROJECT_FORMAT = """write_project spec (JSON; every part is optional, and what i
             "root_note": null, "amplitude": 100, "pitch": 0, "cents": 0, "pan": 0, "attack": 0, "time_mode": "off", "choke": true} ],
  "patterns": [ {"group": "C", "number": 1, "bars": 4,
                 "events": [ {"pad": ".", "step": 0, "velocity": 120}, {"pad": "0", "step": 8, "velocity": 100, "semitones": 3} ],
-                "lanes": [ {"parameter": "lowpass", "points": [ {"step": 0, "value": 1.0}, {"step": 15.5, "value": 0.4} ]} ]} ],
+                "lanes": [ {"parameter": "lowpass", "points": [ {"step": 0, "value": 1.0}, {"step": 15.5, "value": 0.4} ]} ]},
+               {"group": "A", "number": 1, "bars": 4, "swing": 58, "shift": {"2": 2}, "humanize": 6,
+                "grid": {"1": "X.....x...X.....", "2": "....X.......X...", "5": ["x.o.x.o.x.o.x.o.", "x.o.x.o.x.o.xrx."]},
+                "events": [ {"pad": "2", "step": 56, "roll": 4, "span": 4, "velocity": 50, "velocity_to": 110} ]},
+               {"group": "A", "number": 2, "copy_of": 1, "grid": {"1": {"4": "X..x..x...X..x.."}}} ],
  "scene": {"patterns": {"C": 1}, "time_signature": [4, 4]},   // changes scene 1 for the groups named, nothing else; without
                                    // it the scenes stay as they are (a slot with no scene gets scene 1 from the patterns)
  "fader_bases": [ {"group": "C", "parameter": "fx", "value": 0.3} ],      // where the group's fader stands; also assigns it
@@ -158,6 +166,18 @@ Position: step counts 16ths from the pattern's start (24 ticks each, fractions a
 Events and lane points lie before the pattern's end.
 A pattern holds at most 255 events and lane points together. An event's duration (ticks, at most 384) is heard only when the
 pad's play_mode is "key" or "legato"; give the pad a release below 255 then.
+Drum grid: `grid` maps a pad to its hits, one string for a bar. The bar is divided into as many equal steps as the string has characters:
+16 are sixteenths, 8 eighths, 12 and 24 triplets, 32 thirty-seconds. X is an accent (velocity 120), x a hit (100), o soft (70), g a ghost
+(40), 1 to 9 a velocity of 14 times the digit, r two hits inside the step, t three, and . a rest; spaces and | are ignored. One string is
+used for every bar, a list gives bar after bar and repeats, and {"4": "..."} writes only bar 4. Grid and events go together in one pattern.
+Feel: `swing` is the percent of each eighth at which its second sixteenth lands: 50 is straight, 58 four ticks late, 66.7 a triplet. It
+moves grid hits and events given by `step`, never events given by `tick`. `shift` moves every hit the spec writes for a pad by so many
+ticks, later or (negative) earlier, around the pattern's end. `humanize` varies the velocity of grid hits by up to that much, the same on
+every write. A roll is an event with `roll`: that many hits spread evenly over `span` steps, from `velocity` to `velocity_to`.
+Variations: `copy_of` starts from another pattern, by its number in the same group or by an id such as "A01"; the pattern's own number
+edits it in place. Its hits and lanes are kept, except that `grid` replaces a pad's hits in the bars it writes and `lanes` replaces a
+parameter's lane. `events` are added. `bars` defaults to its length, and a longer one repeats it. The copy does not know the feel of what it copies: give it the same `swing` and `shift` for the bars it writes. `changes.groove` says what each such
+pattern became.
 Pads: the record is written whole, so a field you leave out gets its default, not the value the pad had. To change single fields
 use assign_pads with keep_unset=True: `slot` may then be left out too, and all else in the pad's record stays. A pad without a sound yet
 gets the defaults, and with another slot and no trim given the trim becomes the whole new sample. `changes.pad_fields` lists what changed,
@@ -179,7 +199,8 @@ keeps the effect the slot has, "off" switches it off. The sidechain's routing st
 destinations, which replace it whole, or "clear_sidechain": true; its length and shape can be given alone.
 Arrangements: "scenes": [ {"patterns": {"A": 1, "B": 1}}, {"patterns": {"A": 2}} ] writes scenes 1..N and removes any beyond N
 (a group left out keeps its current pattern; a pattern that does not exist becomes an empty one). "song": [1, 2, 1] is the
-order the device's own song mode plays and render_song records. "current_scene" moves the scene cursor.
+order the device's own song mode plays and render_song records. With `scenes` and no `song`, the song stays as long as every scene it
+names still exists (else it becomes [1]), and so does the cursor. "current_scene" moves the scene cursor.
 Which scene plays: the one under the scene cursor. play_pattern(scene=n) and render_song move the cursor for the play and move
 it back afterwards, however the play ends. write_pattern puts its pattern into scene 1, so play_pattern(scene=1) plays it
 wherever the cursor is.
@@ -191,6 +212,71 @@ file for every pad the checkpoint has none for; otherwise the active project is 
 restored and, in `note`, what the slot holds and which project is active; `changed` is false when the slot was exactly that already.
 BPM and fader_bases need a slot that has settings; for an empty slot they are taken from a backup or checkpoint of another
 project that has them. If there is none the write says so; backup_device(sounds=False) saves all nine projects in seconds."""
+
+BEATS = """Making a beat move on the K.O. II. get_guide("project") has the format of everything named here.
+
+What separates a beat from a loop of hits: sounds that belong together, accents and ghosts, timing that leans, a bass that locks to the
+kick, sections that differ, and a check after each step. The style notes below are starting points from common practice, not measurements.
+
+1. Tempo and feel first. Boom bap 82-96 BPM, house 120-128, UK garage 130-136, trap 130-150 and dubstep 140 (both felt in half time),
+   drum and bass 165-175. A tick is 1/96 of a beat: 7.4 ms at 84 BPM, 5.2 at 120, 3.7 at 170, and hits play where they are written
+   (measured 2026-12-25, within 2.5 ms). So the feel is yours to write, and it is the first thing a listener notices.
+
+2. Choose a kit, not single sounds. search_sounds by labels (kick, snare, hat_closed, hat_open, perc, bass, chord) with on_device=True
+   needs no upload. One kick. A snare, or two layered on two pads hit together, a body and a crack. A closed and an open hat, both with
+   "choke": true so the closed one cuts the open one; the device has one mute group, so use it for the hats or for a chopped loop, not
+   both. One or two percussion colours. A bass on a pad with play_mode "key" and a release below 255. One musical element: a chord, a
+   chopped loop, a voice. Few sounds that fit beat many that do not. Balance with amplitude: kick and snare near 100, hats 60 to 80.
+
+3. Write the drums as a grid: one string per pad and bar, 16 characters for the sixteenths. X accent, x hit, o soft, g ghost, . rest,
+   r two hits in the step, t three. One bar each, to start from and change (K kick, S snare or clap, H closed hat, O open hat):
+   boom bap, swing 56-62   K "X......x..X..x.."  S "....X.......X..."  H "x.o.x.o.x.o.x.o."  ghost snare ".......g.g......"
+   house, swing 54-57      K "X...X...X...X..."  S "....X.......X..."  H "xoxoxoxoxoxoxoxo"  O "..x...x...x...x."
+   UK garage, swing 60-66  K "X.........x....."  S "....X.......X..."  H "..x...x..xx...x."
+   trap, straight          K "X......x..x....."  S "........X......."  H "x.x.x.x.x.xrx.t."
+   dubstep, straight       K "X.....x........."  S "........X......."  H "x.x.x.x.x.x.x.x."
+   drum and bass, straight K "X.........X....."  S "....X.......X..."  H "x.x.x.x.x.x.x.x."  ghost snare ".......g.g.....g"
+   Use two different bars for the kick, not one repeated: a list of strings gives bar after bar.
+
+4. Lean the timing. `swing` moves the off sixteenths late: 50 is straight, 54-58 light, 62 heavy, 66.7 a triplet. It moves only hits on
+   every second sixteenth, so a pattern swings through what it has there: a kick pickup, a ghost snare, sixteenth hats. `shift` moves one
+   pad: a snare 1 to 3 ticks late sits back, hats 1 or 2 ticks early push, and the kick stays on the grid. A few ticks are enough: at
+   90 BPM three ticks are 21 ms.
+
+5. Nothing at one velocity. Velocity is level here: 127 against 40 was 9 dB. Accent the hats on the beat and play the ones between
+   softer, put ghost snares (g) around the backbeat, and give grid hits a `humanize` of 4 to 10.
+
+6. Fills and rolls. Change the last bar of every four or eight: {"4": "..."} in a grid writes only that bar. A snare roll into the next
+   section is one event with `roll`, `span` and a rising `velocity_to`. Hat rolls are r and t in the grid.
+
+7. Bass. Notes as events with "concert" (the note it should sound at) and a duration, on a pad in "key" mode. Follow the kick's rhythm
+   and leave the snare alone. Let the kick duck the bass with the sidechain (fx.sidechain_sources and sidechain_destinations). The pitch
+   the library measured for a single note is good evidence; for a chord or a loop there is no reliable key here: ask the human, or ask
+   listen and treat the answer as a guess.
+
+8. A sample. chop_sample cuts a loop across twelve pads; play the slices in a new order instead of 1, 2, 3, 4. Tempo by pitch:
+   12 * log2(target BPM / source BPM) semitones, so a 76 BPM loop at 84 is +1.7. Chops on pads in "key" mode with event durations cut
+   each other off without needing the mute group.
+
+9. Sections. A song is scenes, and a scene names one pattern for each group. Make each section's pattern a variation with `copy_of`
+   (repeat its `swing` and `shift` in the copy):
+   verse 2 is verse 1 with another fourth bar, the hook adds a part (a crash on the one, an open hat, a shaker, a lead), a breakdown drops
+   kick and bass, an intro opens a "lowpass" lane on the sample's group. A fader lane needs up to 200 ms to arrive, so place a point half a
+   step ahead of the hit it shapes. Change something every four bars. A common order: intro 4 bars, verse 8, hook 8, verse 8, hook 8,
+   breakdown 4, hook 8, outro 4.
+
+10. Movement the device has: fader lanes (level, pitch, lowpass, highpass, fx send, pan and more), one master effect with a send per
+    group, the sidechain, the output compressor. Punch-in effects and loop mode take no MIDI: they are for the human's hands
+    (human_steps). A stutter can be written as a roll.
+
+11. Check after each step, the cheap way. play_pattern(scene=n) plays one scene; render_song(positions=[...]) only the positions that
+    changed. `midi_note_ons` must equal `expected_events`: when it is lower the device ran out of voices (16 mono or 12 stereo, fewer with
+    long or stretched sounds), so thin out what overlaps. Compare the band balance between sections with measure_take. The timing grade
+    reads soft attacks and hits that sound together as late or early: believe it for single drum hits only. listen gives a second opinion
+    that is often wrong about single hits. The human's ears decide: give them the WAV path and ask.
+
+How a beat goes flat: every hit at one velocity, every bar the same, hats as loud as the kick, bass and kick on top of each other with no
+ducking, sections that differ in nothing, too many sounds."""
 
 HUMAN_STEPS = {
     "system_settings": "System settings: press SHIFT+ERASE. Navigate with - and + and ENTER, or type a setting's code on the pads (e.g. 1 0 1); the display shows the new value briefly. If it does not, confirm with ENTER. SHIFT+ENTER goes back a page; MAIN returns to the normal screen.",
@@ -293,7 +379,7 @@ those two is within what 30 sounds can show.
 critique_take is the older and narrower tool: another model hears a whole take and answers with scores and suggested changes against
 a target vibe. How well that one hears was not measured. For an open question, use listen."""
 
-GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE, "listening": LISTENING,
+GUIDES = {"quickstart": QUICKSTART, "beats": BEATS, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE, "listening": LISTENING,
           "human": "Topics for human_steps: " + ", ".join(sorted(HUMAN_STEPS))}
 
 

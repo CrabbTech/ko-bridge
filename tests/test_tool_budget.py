@@ -7,7 +7,7 @@ from mcp import Client
 
 from ko_bridge import server as srv
 
-TOTAL = 56_000              # characters of descriptions and schemas; 68,332 before the list was cut down
+TOTAL = 60_000              # characters of descriptions and schemas; 68,332 before the list was cut down, 56,000 until patterns got the drum grid, feel and copy_of
 DESCRIPTION = 700           # characters of one tool's description
 # Characters of each tool when the budget was set, 54,029 in all. Only the messages use them: they need not follow every change.
 SIZES = {
