@@ -45,12 +45,13 @@ get_status. Sounds live in slots that all projects share (list_sounds); search_s
 computer, generate_sounds makes any sound you can describe (about $0.10 a request, under a daily limit), and load_sound
 puts one on the device. A project slot (1-9) holds pads, patterns, scenes, BPM and FX: describe_project reads it,
 write_project writes it from a spec, assign_pads and write_pattern are the short forms. Every project write saves the slot
-as a checkpoint first, is read back, and is undone if it differs; restore_checkpoint puts the slot back to its state
-before the last write. Checkpoints do not hold sounds: what a sound slot held is copied into the library before it is
-replaced or deleted. play_notes plays pads live; play_pattern records a scene and grades it against the grid, which needs
-the device set to receive MIDI clock (human_steps("midi_clock_in")). panic silences the device. Anything longer than about
-25 s comes back at once as a job: poll job_status(job_id) and send no other device calls meanwhile. System settings cannot
-be read or written over USB: human_steps gives the key presses, and search_manual searches the device's own guide."""
+as a checkpoint first, is read back, and is undone if it differs; restore_checkpoint puts back what the slot held before
+the last write, but no write removes a file: patterns added since stay in the slot. Checkpoints do not hold sounds: what
+a sound slot held is copied into the library before it is replaced or deleted. play_notes plays pads live; play_pattern
+records the scene under the scene cursor, or the one you name, and grades it against the grid, which needs the device
+set to receive MIDI clock (human_steps("midi_clock_in")). panic silences the device. Anything longer than about 25 s
+comes back at once as a job: poll job_status(job_id) and send no other device calls meanwhile. System settings cannot be
+read or written over USB: human_steps gives the key presses, and search_manual searches the device's own guide."""
 
 
 def _version() -> str:
@@ -533,7 +534,7 @@ def _spec(spec) -> ProjectSpec:
     return spec if isinstance(spec, ProjectSpec) else ProjectSpec.model_validate(spec)
 
 
-def _write(project: int, spec: ProjectSpec, label: str, reload: bool, wait: bool | None) -> dict[str, Any]:
+def _write(project: int, spec: ProjectSpec, label: str, reload: bool, wait: bool | None, into_scene_one: bool = False) -> dict[str, Any]:
     expected = 15.0 + 1.5 * len({p.slot for p in spec.pads if p.slot and p.trim_end is None})
 
     def work(job: Job | None) -> dict[str, Any]:
@@ -564,13 +565,17 @@ def _write(project: int, spec: ProjectSpec, label: str, reload: bool, wait: bool
             result["checkpoint_seconds"] = round(read_s, 2)
             result["changes"] = changes
             result["note"] = "allow about 6 s before starting playback so the sequencer settles on the new project"
+            if into_scene_one:
+                cursor = PJ.scene_cursor(tar)
+                result["scene_note"] = ("the scene cursor is on scene 1, so play_pattern() plays the pattern just written" if cursor == 1 else
+                                        f"the scene cursor is on scene {cursor}, which play_pattern() plays: play_pattern(scene=1) plays the pattern just written")
             return result
     return _run_or_job("write_project", f"P{project}-{label}", expected, wait, work)
 
 
 @mcp.tool(annotations=OVERWRITES)
 def write_project(project: Project, spec: Annotated[ProjectSpec, Param(description='the format of get_guide("project")')], reload: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot: compile the spec over the slot's current archive (unmentioned pads, patterns and members survive; `scene` changes scene 1 only, `scenes` replaces the whole list, neither leaves the scenes alone), checkpoint the slot, write, read back and compare byte for byte, then reload so the device plays it. When the comparison fails the previous archive is put back and this raises. `changes` in the result lists what the write did to the slot; describe_project shows what it holds then. About 13 s for a 60 KB project."""
+    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot: compile the spec over the slot's current archive (unmentioned pads, patterns and members survive; `scene` changes scene 1 only, `scenes` replaces the whole list, neither leaves the scenes alone), checkpoint the slot, write, read back and compare byte for byte, then reload so the device plays it. When the comparison fails the previous archive is put back and this raises. A write adds and replaces; it cannot remove a pattern from the slot or empty it. `changes` in the result lists what the write did to the slot; describe_project shows what it holds then. About 13 s for a 60 KB project."""
     return _write(project, _spec(spec), "write", reload, wait)
 
 
@@ -583,10 +588,10 @@ def assign_pads(project: Project, pads: list[PadSpec], wait: bool | None = None)
 
 @mcp.tool(annotations=OVERWRITES)
 def write_pattern(project: Project, pattern: PatternSpec, bpm: Bpm | None = None, set_scene: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write one group pattern (events by 16th step or tick, fader lanes) and, by default, point scene 1 at it for its group: the other groups of scene 1, every other scene, the song and the scene cursor stay as they are. play_pattern(scene=1) is the way to be sure it is what plays. set_scene=False leaves the scenes alone altogether; only a slot without any scene gets scene 1 from the pattern. bpm patches the project tempo."""
+    """Write one group pattern (events by 16th step or tick, fader lanes) and, by default, point scene 1 at it for its group: the other groups of scene 1, every other scene, the song and the scene cursor stay as they are. play_pattern(scene=1) plays it wherever the cursor is; `scene_note` says where that is. set_scene=False leaves the scenes alone altogether; only a slot without any scene gets scene 1 from the pattern. bpm patches the project tempo."""
     pattern = pattern if isinstance(pattern, PatternSpec) else PatternSpec.model_validate(pattern)
     spec = ProjectSpec(bpm=bpm, patterns=[pattern], scene=PJ.SceneSpec(patterns={pattern.group: pattern.number}) if set_scene else None)
-    return _write(project, spec, f"{pattern.id}", True, wait)
+    return _write(project, spec, f"{pattern.id}", True, wait, into_scene_one=set_scene)
 
 
 @mcp.tool(annotations=SETS)
@@ -600,13 +605,13 @@ def select_project(project: Project) -> dict[str, Any]:
 
 @mcp.tool(annotations=RO)
 def list_checkpoints(project: Project | None = None, limit: Annotated[int, Param(ge=1)] = 20, kind: CheckpointKind | None = "write") -> list[dict[str, Any]]:
-    """The archives saved before each write, the last `limit` of them, newest last. kind "write" (default): before the writes that were asked for; the newest of a slot is what restore_checkpoint(project) without a name puts back, the state before the last such write. "restore": what a restore replaced, so naming the newest of them undoes the restore. "play": before the bridge's own writes while playing a scene. None: all."""
+    """The archives saved before each write, the last `limit` of them, newest last. kind "write" (default): before the writes that were asked for; the newest of a slot is what restore_checkpoint(project) without a name puts back, what the slot held before the last such write. "restore": what a restore replaced, so naming the newest of them undoes the restore. "play": before the bridge's own moves of the scene cursor while playing. None: all."""
     return EP133(port_hint=_cfg().midi_hint).checkpoints(project, kind)[-limit:]
 
 
 @mcp.tool(annotations=OVERWRITES)
 def restore_checkpoint(project: Project, checkpoint: str | None = None) -> dict[str, Any]:
-    """Put a project slot back to a saved archive. Without a name: to its state before the last write that was asked for (write_project, assign_pads, write_pattern, chop_sample); asking again gives the same state, it does not go further back or undo the restore. With `checkpoint` (a path from list_checkpoints): to that one. What the slot held is checkpointed first (kind "restore"). The result says which one was restored, and `changed` is false when the slot held exactly that already."""
+    """Put back every file a saved archive holds: scenes, song, cursor, pads, settings, effects and its patterns, with the same bytes. It cannot remove files added since: they stay in the slot and are named in `left_in_place` (a pattern no scene names does not play). Without a name: what the slot held before the last write that was asked for (write_project, assign_pads, write_pattern, chop_sample); asking again gives the same state, it does not go further back or undo the restore. With `checkpoint` (a path from list_checkpoints): that one. What the slot held is checkpointed first (kind "restore"). The result says which one was restored and, in `note`, what the slot holds now; `changed` is false when it held all of that already."""
     with _device() as (ep, _c):
         if checkpoint is not None:
             real = os.path.realpath(os.path.expanduser(checkpoint))
@@ -648,16 +653,13 @@ class LiveNote(BaseModel):
         return PJ.pad_note(self.group, self.pad)
 
 
-# The scene the device plays on the Mac's START when no scene is put in front: "cursor" (the one under the scene cursor) or
-# "first" (scene 1). Both were observed in October 2026; None: not settled, so the grade takes the cursor's and the result says so.
-START_PLAYS: Literal["cursor", "first"] | None = None
-_SCENE_ONE = "`scene=1` is the way to be sure that a pattern written with write_pattern is the one played and graded"
-_WITHOUT_SCENE = {"cursor": "Without `scene` the scene under the scene cursor plays and is graded.",
-                  "first": "Without `scene` scene 1 plays and is graded, wherever the scene cursor is.",
-                  None: f"Without `scene` nothing is written, and the grade is taken against the scene under the scene cursor, but the device may play scene 1 instead: {_SCENE_ONE}."}[START_PLAYS]
+# The scene the device plays on the Mac's START: the one under the scene cursor. Measured 2026-12-24: a project whose three scenes play
+# three different pads, written with the cursor on scene 2, 3, 1 and 2, sent back the notes of 2, 3, 1 and 2. On 2026-10-16 START was
+# seen to play scene 1 whatever the cursor said, after the cursor had selected the scene earlier that day; the device does not do that now.
+START_PLAYS = "cursor"
 
 
-@mcp.tool(annotations=RW, description=f"""Play a scene of the active project from the Mac and record it: MIDI START, then clock at `bpm` (default the bridge's default BPM, not the project's) for `bars` bars, then STOP. The result has the take (the USB audio), how many notes the device sent, and `grade`: how far the onsets are from the grid. The device must be set to receive MIDI clock (human_steps("midi_clock_in")). `project` selects a slot first. `scene` plays that scene: it is written into scene 1 for the play and the slot's archive is put back byte for byte afterwards, also when the play fails or is cancelled (two checkpointed writes, about 40 s more). {_WITHOUT_SCENE}""")
+@mcp.tool(annotations=RW, description=f"""Play a scene of the active project from the Mac and record it: MIDI START, then clock at `bpm` (default the bridge's default BPM, not the project's) for `bars` bars, then STOP. The result has the take (the USB audio), how many notes the device sent, and `grade`: how far the onsets are from the grid. The device must be set to receive MIDI clock (human_steps("midi_clock_in")). `project` selects a slot first. Without `scene` the scene under the scene {START_PLAYS} plays and is graded (`graded_scene`), and nothing is written. `scene` plays that scene: the cursor is moved to it for the play and moved back afterwards, also when the play fails or is cancelled (two checkpointed writes that change nothing else, about 40 s more; none when the cursor is there already).""")
 def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, project: Project | None = None, name: str | None = None,
                  scene: int | None = None, wait: bool | None = None) -> dict[str, Any]:
     """Play a scene of the active project from the Mac, record and grade it (the description above is what an agent reads)."""
@@ -675,13 +677,12 @@ def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, pr
             active = ep.active_project()
             if scene is None:
                 desc = ep.describe_project(active["project"]) if active.get("project") else {}
-                cursor = desc.get("scene_cursor") or 1
-                graded = 1 if START_PLAYS == "first" else cursor
+                graded = desc.get("scene_cursor") or 1
                 desc = {**desc, "scene_cursor": graded} if desc else {}
                 out, res, expected_events = _clocked_play(ep, cfg2, desc, tempo, bars, record, job)
             elif active.get("project"):
-                with _any_scene_in_front(ep, active["project"], job) as (desc, put_in_front):
-                    put_in_front(scene)
+                with _moving_cursor(ep, active["project"], job) as (desc, move_to):
+                    move_to(scene)
                     out, res, expected_events = _clocked_play(ep, cfg2, {**desc, "scene_cursor": scene}, tempo, bars, record, job)
             else:
                 raise RuntimeError(f"no project is active, so there is no scene {scene} to play: pass `project`")
@@ -690,8 +691,6 @@ def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, pr
             out["scene"] = scene
         elif desc.get("scenes"):
             out["graded_scene"] = graded
-            if START_PLAYS is None and cursor != 1:
-                out["graded_scene_note"] = f"scene {cursor}, the one under the cursor; the device may have played scene 1 instead: {_SCENE_ONE.replace('`', '')}"
         if "recording" in res:
             rec = res["recording"]
             grade = player.grade(rec, res["start_sample"], [e["time_s"] for e in expected_events]) if expected_events else {}
@@ -733,58 +732,62 @@ class ClockNotReceived(RuntimeError):
 
 
 @contextlib.contextmanager
-def _any_scene_in_front(ep: EP133, project: int, job: Job | None):
-    """For playing single scenes of a project: gives its describe() view and a function that makes a scene the one the Mac's
-    START plays (see project.scene_in_front). However the block ends, the slot gets its original archive back."""
+def _moving_cursor(ep: EP133, project: int, job: Job | None):
+    """For playing single scenes of a project: gives its describe() view and a function that moves the scene cursor, which is what
+    the Mac's START plays (START_PLAYS). However the block ends, the cursor is moved back. Each move is a checkpointed write that
+    changes the cursor byte and nothing else; a cursor that is there already is not written."""
     original, _meta, _seconds = ep.read_project(project)
-    slot, front, saved = original, None, None
+    home, slot, saved = PJ.scene_cursor(original), original, None
 
-    def put_in_front(scene: int) -> None:
-        nonlocal slot, front, saved
-        if front == scene:
+    def move_to(scene: int) -> None:
+        nonlocal slot, saved
+        PJ.need_scene(original, scene)
+        if PJ.scene_cursor(slot) == scene:
             return
-        tar = PJ.scene_in_front(original, scene)
         check(_cancel(job))
-        _stage(job, f"putting scene {scene} in front")
-        if saved is None:
-            saved = ep.checkpoint_of(project, original, f"front-{scene}", "play")
-        ep.write_project(project, tar, f"front-{scene}", base=slot, kind="play", checkpoint=saved if slot is original else None)
-        slot, front = tar, scene
+        _stage(job, f"moving the scene cursor to scene {scene}")
+        first = saved is None
+        if first:
+            saved = ep.checkpoint_of(project, original, f"cursor-{scene}", "play")
+        tar = PJ.with_cursor(slot, scene)
+        ep.write_project(project, tar, f"cursor-{scene}", base=slot, kind="play", checkpoint=saved if first else None)
+        slot = tar
 
     failure: BaseException | None = None
     try:
-        yield PJ.describe(original), put_in_front
+        yield PJ.describe(original), move_to
     except BaseException as e:
         failure = e
         raise
     finally:
         if saved is not None:
-            _stage(job, "putting the original scenes back")
+            _stage(job, f"moving the scene cursor back to scene {home}")
             try:
                 current, _meta, _seconds = ep.read_project(project)
-                if current != original:
-                    ep.write_project(project, original, "scenes-restore", base=current, kind="play")
+                back = PJ.with_cursor(current, home) if PJ.is_whole(current) and PJ.scene_cursor(current) is not None else original     # a move that was cut short
+                if current != back:
+                    ep.write_project(project, back, f"cursor-{home}", base=current, kind="play")
             except Exception as e:
                 trouble = str(e) if isinstance(e, E.NotReloaded) else (
-                    f"project {project} may still have another scene in front, because its original archive could not be written back ({type(e).__name__}: {e}). "
-                    f"The original is the checkpoint {saved}: restore_checkpoint({project}, checkpoint=<that path>) puts it back")
+                    f"the scene cursor of project {project} may not be back on scene {home}, because moving it back failed ({type(e).__name__}: {e}). "
+                    f"The archive from before the play is the checkpoint {saved}: restore_checkpoint({project}, checkpoint=<that path>) puts it back")
                 first = f"{type(failure).__name__}: {failure}".removesuffix(": ") + ". Besides, " if failure else ""
                 raise RuntimeError(first + trouble) from (failure or e)
 
 
 @mcp.tool(annotations=RW)
 def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm | None = None, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
-    """Record a project's whole song from the Mac with nobody at the device: for each song position its scene is copied into
-    scene 1 (a checkpointed write, about 13 s), plays under MIDI clock for the length of its longest pattern and is
+    """Record a project's whole song from the Mac with nobody at the device: for each song position the scene cursor is moved to
+    its scene (a checkpointed write, about 13 s), which plays under MIDI clock for the length of its longest pattern and is
     recorded, and the pieces are stitched into one WAV (plus one take per position with its timing grade). However this ends,
-    the slot gets its original archive back. The device must be set to receive MIDI clock (101) once; the song mode of the
+    the cursor is moved back to where it was. The device must be set to receive MIDI clock (101) once; the song mode of the
     device itself is not used. Runs as a job; cancel_job stops it, and the positions that were finished are stitched."""
     def work(job: Job | None) -> dict[str, Any]:
         import numpy as np
 
         pieces, takes = [], []
         sr = 48000
-        with _device() as (ep, cfg), _any_scene_in_front(ep, project, job) as (desc, put_in_front):
+        with _device() as (ep, cfg), _moving_cursor(ep, project, job) as (desc, move_to):
             song = [int(p) for p in (positions or desc.get("song") or [desc.get("scene_cursor") or 1])]
             tempo = float(bpm or desc.get("bpm") or cfg.default_bpm)
             scenes = {s["scene"]: s for s in desc.get("scenes", [])}
@@ -802,7 +805,7 @@ def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm |
                 if scene is None:
                     raise RuntimeError(f"song position {index + 1} names scene {scene_no}, which is not defined")
                 bars = max([desc["patterns"][f"{g}{n:02d}"]["bars"] for g, n in scene["patterns"].items() if n and f"{g}{n:02d}" in desc["patterns"]] or [1])
-                put_in_front(scene_no)
+                move_to(scene_no)
                 _stage(job, f"position {index + 1}/{len(song)}: scene {scene_no}, {bars} bars")
                 out, res, expected = _clocked_play(ep, cfg, {**desc, "scene_cursor": scene_no}, tempo, bars, True, job)
                 if res.get("cancelled"):
@@ -1346,7 +1349,7 @@ def run() -> None:
     C.load_secrets()   # GEMINI_API_KEY and friends from ~/Music/ko-bridge/secrets.env; values are never logged
     try:
         _server.run(transport="stdio")
-    finally:           # job threads die with the process: not in the middle of a write, nor with another scene in front
+    finally:           # job threads die with the process: not in the middle of a write, nor with the scene cursor moved
         JOBS.stop(over=True)
         until = time.monotonic() + LEAVE_SECONDS
         while _device_lock.locked() and time.monotonic() < until:

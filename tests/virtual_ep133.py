@@ -11,7 +11,11 @@ relying on it.
 
  rule                                                        | citation
  ------------------------------------------------------------+---------------------------------------------------------------
- 1  a project archive reads back byte for byte as written    | S:97-102, S:115
+ 1  a project write unpacks into the slot: the archive's     | measured on the device 2026-12-24: 10,752 B written over
+    members are written, the others stay. The read-back is   | 61,952 B read back at 58,880 B with the extra pattern
+    the slot's whole content in the device's member order;   | members still there; the empty 4,096 B archive written over
+    so an archive with every member the slot has reads back  | a project left it unchanged. Byte for byte when nothing
+    byte for byte as written                                 | else is in the slot: S:97-102, S:115
  2  a sound's PCM reads back byte for byte as written        | S:99-100, S:124
  3  file id of project P = 3000 + (P - 1) * 1000; a sound's  | FC project_fid, sound_fid; ep133.py active_project;
     is its slot number; /sounds is 1000, /projects 2000      | J roundtrip.json active_before (4000 = project 2)
@@ -58,6 +62,19 @@ relying on it.
  A8 a pad record on an empty sound slot is stored as written | ASSUMED: not tried; the bridge refuses to write one
  A9 the flags of a node are the ones it was created with     | ASSUMED: created with 0x06 and 0x05 (S:114, S:124), the
                                                              | flags in a reply were not recorded
+ A10 after a merge the members read back as pads, patterns,  | ASSUMED: this is the order of every device-made archive seen
+    scenes, settings, fx_settings, sorted by name in each    | (epsysex/tar.py, S:116); the order after a merge was not noted
+ A11 a directory entry in the archive never removes the      | ASSUMED: the empty archive (six directory entries) removed
+    files in that directory                                  | nothing; no other mix of entries was tried
+ A12 no file operation used here empties a slot              | ASSUMED: whether the device's own project erase is the only
+                                                             | way to do that is not known
+ A13 a write that is cut short leaves the first part of the  | ASSUMED: never seen; the worst case for the bridge. The device
+    archive and nothing else in the slot                     | may as well keep the members that did not arrive
+ ------------------------------------------------------------+---------------------------------------------------------------
+
+Not simulated, because this device does not play: an external MIDI START plays the scene under the scene cursor (measured on the
+device 2026-12-24: a project of three scenes written with the cursor on 2, 3, 1 and 2 sent back the notes of 2, 3, 1 and 2). An
+observation of 2026-10-16 that it played scene 1 whatever the cursor said (S, "Which scene the Mac's START plays") no longer holds.
 """
 from __future__ import annotations
 
@@ -75,10 +92,11 @@ from epsysex.devicelock import LOCK_PATH, DeviceLockError
 from epsysex.fileclient import (PROJECTS_NODE_ID, SOUND_CREATE_FLAGS, SOUNDS_NODE_ID, FileClient, _validate_sample_metadata, group_root_fid,
                                 project_fid, sound_fid)
 from epsysex.sysex import EP133_PRODUCT, DebugFrameError, EPSysExError, StatusRejectionError
-from epsysex.tar import build_archive, iter_members, member_payloads
+from epsysex.tar import BLOCK, build_archive, iter_members, member_payloads, tar_padding
 
 NAME_ACCEPTED = 16                   # rule 9, A1
 PROJECT_FLAGS = 0x06                 # rule 3, A9
+MEMBER_ORDER = ("pads", "patterns", "scenes", "settings", "fx_settings")     # rule 1, A10
 WRITE_SECONDS, READ_SECONDS = 2.0, 0.2   # rule 17
 RATE = 46875
 
@@ -123,6 +141,30 @@ def make_project(scenes: int | list[list[int]] = 3, song: list[int] | None = Non
     if bpm is not None:
         doc["settings"] = {"bpm": bpm, "unsafeFabricate": True}
     return compile_project(doc)
+
+
+def unpack(slot: bytes, tar: bytes) -> bytes:
+    """What a slot holds after the archive has been written to it (rule 1, A10, A11). A member that was cut short (A13) is dropped."""
+    members: dict[str, bytes] = {}
+    for archive in (slot, tar):
+        for name, at, size, _typeflag in iter_members(archive):
+            end = at + size + tar_padding(size)
+            if end <= len(archive):
+                members[name] = archive[at - BLOCK: end]
+
+    def place(name: str) -> tuple[int, str]:
+        top = name.split("/")[0]
+        return MEMBER_ORDER.index(top) if top in MEMBER_ORDER else len(MEMBER_ORDER), name
+    return b"".join(members[name] for name in sorted(members, key=place)) + b"\0" * 1024
+
+
+def flip(data: bytes, at: int) -> bytes:
+    return data[:at] + bytes([data[at] ^ 0xFF]) + data[at + 1:]
+
+
+def flip_last_file(tar: bytes) -> bytes:
+    """The archive with the last byte of its last file changed; of an archive without a file, the last byte of all."""
+    return flip(tar, max((at + size for _name, at, size, typeflag in iter_members(tar) if typeflag != "5" and size), default=len(tar)) - 1)
 
 
 # ----------------------------------------------------------------------------- the device
@@ -252,10 +294,10 @@ class VirtualEP133:
         self._interruptions[operation] = (keep, error or EPSysExError("timed out waiting for response to request id 768"))
 
     def alter_readback(self, project: int | None = None, sound: int | None = None, change: Callable[[bytes], bytes] | None = None) -> None:
-        """The first read of the project or the sound after its next write returns other bytes than were written (the last
-        byte flipped, or `change(data)`); what is stored, and every later read, is as written."""
+        """The first read of the project or the sound after its next write returns other bytes than are stored (the last byte of
+        the project's last file or of the sound flipped, or `change(data)`); what is stored, and every later read, is right."""
         key = ("project", project) if project is not None else ("sound", sound)
-        self._altered[key] = [False, change or (lambda data: data[:-1] + bytes([data[-1] ^ 0xFF]))]
+        self._altered[key] = [False, change or (flip_last_file if project is not None else lambda data: flip(data, len(data) - 1))]
 
     def hold(self, operation: str, after: int = 0) -> Hold:
         """Stop the next call of the operation (or the one `after` more) until the test releases it."""
@@ -338,9 +380,9 @@ class VirtualEP133:
             keep, error = self._interruptions.pop("write_project_archive")
             self.projects[number] = tar[: int(len(tar) * keep)]
             raise error
-        self.projects[number] = self._reset_long_trims(tar)
+        self.projects[number] = unpack(self.projects[number], self._reset_long_trims(tar))
         self._written("project", number)
-        self.debug_loop = self._loader_error(tar)                                      # A5
+        self.debug_loop = self._loader_error(self.projects[number])                    # A5
 
     def _reset_long_trims(self, tar: bytes) -> bytes:
         """Rule 10; a pad on an empty slot is left as it is (A8)."""

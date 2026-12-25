@@ -35,7 +35,8 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    writes everything in one go: pads, patterns, fader lanes, scenes, song, BPM, effects. get_guide("project") has the format.
    Each is a write of about 13 s, so for more than one change use write_project.
 7. Play it. play_notes plays pads live and records them (3.5 ms from note to sound). play_pattern(bpm=..., bars=4, scene=1)
-   plays scene 1 under the Mac's clock, records it and grades the timing (hits land within about 4 ms of the grid).
+   plays scene 1 under the Mac's clock, records it and grades the timing (hits land within about 4 ms of the grid); without
+   scene= it plays the scene under the scene cursor.
    render_song(n) records the whole song, scene by scene, into one WAV with nobody at the device. record_audio records
    what the human plays. Apart from the clock setting nobody has to arm or time anything at the device.
 8. Judge it. measure_take has the numbers, critique_take the spectral balance and, with a key, a model's opinion. The
@@ -60,8 +61,9 @@ What costs money (all of it needs GEMINI_API_KEY; get_status says whether it is 
 
 What the bridge protects, and what it does not:
 - Every project write saves the slot as a checkpoint first and is read back; when that differs, the previous archive is put
-  back and the write reports an error. restore_checkpoint(n) puts the slot back to its state before the last write that was
-  asked for, however often it is called; older states go by name (list_checkpoints).
+  back and the write reports an error. restore_checkpoint(n) puts back what the slot held before the last write that was
+  asked for, however often it is called; older states go by name (list_checkpoints). It cannot remove what was added since:
+  such patterns stay in the slot, and do not play once no scene names them. No write can empty or shrink a project.
 - Checkpoints hold projects, not sounds. An occupied sound slot is replaced or deleted only with the acknowledgement text the
   tool asks for, and what it held is copied into the library first, so that load_sound can put it back. That is all that
   protects the factory sounds in 1-599 from being replaced; delete_sound wants allow_factory=True for them as well.
@@ -69,7 +71,7 @@ What the bridge protects, and what it does not:
 - One thing at a time: long work runs as a job, and while it does the device takes no other call. panic() stops whatever
   plays or runs and silences the device."""
 
-DEVICE = """EP-133 K.O. II: what was measured on one unit (128 MB, OS 2.5.x) in October 2026. docs/spike-results.md in the
+DEVICE = """EP-133 K.O. II: what was measured on one unit (128 MB, OS 2.5.x), in October 2026 unless a date says otherwise. docs/spike-results.md in the
 repository has the details. search_manual searches Teenage Engineering's own guide for everything else.
 
 OS 2.6: Teenage Engineering released it on 2026-12-04. Its notes change how pads answer MIDI: a pad without a channel of its
@@ -91,14 +93,15 @@ not, on the same mix.
 Time: 96 ticks a beat. The device sets a time signature per scene, but the bridge calculates in 4/4 throughout: bar lengths
 (384 ticks), the grading and the number of clocks sent. Results point out a scene that is not in 4/4.
 A project archive holds 48 pad records, up to 99 patterns a group (at most 255 events and lane points each), up to 99 scenes,
-the song, and settings (BPM, faders, effect, compressor, sidechain). A write replaces the whole archive; the bridge compiles
-your spec over the current one, so what you do not name stays.
+the song, and settings (BPM, faders, effect, compressor, sidechain). The device unpacks a written archive into the slot: files in
+it are added or replaced, files it lacks stay (measured 2026-12-24). So no write, and no restore, removes a pattern or empties a
+slot. The bridge compiles your spec over the current archive, so what you do not name stays.
 Speed: sound upload about 24 KB/s (a 2 s mono sound 8 s, twelve of them 3 minutes with verification), project write about
 11 KB/s and 2 s, reads 25-29 KB/s, a full backup of 52 MB of sounds 29 minutes.
 Settling: when a pad was hit 3 s after a project switch, the USB audio once stuck on a constant buzz. The bridge's own playing
 tools therefore wait until 6 s after the last file traffic, and a take carries a warning when it caught such a buzz.
-Which scene plays on the Mac's START: in October both were observed, the scene under the cursor and scene 1 whatever the
-cursor said. play_pattern(scene=n) and render_song work either way.
+Which scene plays on the Mac's START: the one under the scene cursor (measured 2026-12-24, four plays out of four; an
+observation of 2026-10-16 that it played scene 1 is not what the device does now).
 On internal clock (setting 100) the device ignores the Mac's START and clock.
 Out of the Mac's reach: every system setting (MIDI clock, channel, USB audio input, recording rate...): human_steps has the
 key presses. Program Change does not choose sounds (removed in OS 2.0.2): sounds and patterns are chosen by writing the project.
@@ -135,9 +138,10 @@ means "off". The sidechain stays as it is in the slot unless you give sources or
 Arrangements: "scenes": [ {"patterns": {"A": 1, "B": 1}}, {"patterns": {"A": 2}} ] writes scenes 1..N and removes any beyond N
 (a group left out keeps its current pattern; a pattern that does not exist becomes an empty one). "song": [1, 2, 1] is the
 order the device's own song mode plays and render_song records. "current_scene" moves the scene cursor.
-Which scene plays: play_pattern(scene=n) and render_song copy the wanted scene into scene 1 for the play and put the slot's
-archive back afterwards, however the play ends. Without scene=, whether the Mac's START plays the scene under the cursor or
-scene 1 has been seen both ways, so scene=1 is the way to be sure that a pattern from write_pattern is what you hear.
+Which scene plays: the one under the scene cursor. play_pattern(scene=n) and render_song move the cursor for the play and move
+it back afterwards, however the play ends. write_pattern puts its pattern into scene 1, so play_pattern(scene=1) plays it
+wherever the cursor is.
+A pattern cannot be removed, only replaced: to silence one, write it without events or point the scenes at another.
 BPM and fader_bases need a slot that has settings; for an empty slot they are taken from a backup or checkpoint of another
 project that has them. If there is none the write says so; backup_device(sounds=False) saves all nine projects in seconds."""
 

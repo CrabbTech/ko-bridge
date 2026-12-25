@@ -15,7 +15,7 @@ from epsysex.tar import member_payloads, patch_member_in_place
 import ko_bridge
 from ko_bridge.project import describe
 
-from .virtual_ep133 import EMPTY_PROJECT, VirtualEP133, VirtualFileClient, make_project, noise, pcm16, tone
+from .virtual_ep133 import EMPTY_PROJECT, VirtualEP133, VirtualFileClient, build_archive, make_project, noise, pcm16, tone, unpack
 
 
 @pytest.fixture
@@ -57,6 +57,22 @@ def test_a_project_reads_back_as_written_and_the_client_names_it(client, device)
     assert data == tar and meta == {"fid": 11000, "flags": 6, "byteSize": len(tar), "name": "09", "project": 9}
     assert device.names() == ["write_project_archive", "read_project_archive"] and device.operations[0].args == {"project": 9, "data": tar}
     assert len(EMPTY_PROJECT) == 4096 and device.projects[6] == EMPTY_PROJECT and describe(EMPTY_PROJECT)["members"] == 6
+
+
+def test_a_write_unpacks_into_the_slot_and_removes_nothing(client, device):
+    """Both observations of 2026-12-24: the empty archive over a project, and one with fewer patterns over one with more."""
+    big, small = make_project(scenes=3, bpm=97.0), make_project(scenes=1, bpm=120.0)
+    client.write_project_archive(9, big)
+    client.write_project_archive(9, EMPTY_PROJECT)
+    assert client.read_project_archive(9)[0] == big
+    client.write_project_archive(9, small)
+    back = client.read_project_archive(9)[0]
+    files = member_payloads(back)
+    assert files == {**member_payloads(big), **member_payloads(small)} and len(small) < len(back) == len(big) and describe(back)["bpm"] == 120.0
+    assert list(files) == list(member_payloads(big)), "in the device's order"
+    assert unpack(big[: len(big) // 2], big) == big == unpack(EMPTY_PROJECT, big), "what was cut short is replaced"
+    client.write_project_archive(9, build_archive([{"name": "patterns/b07", "payload": bytes(4)}]))
+    assert list(member_payloads(client.read_project_archive(9)[0])).index("patterns/b07") == list(files).index("patterns/b03") + 1
 
 
 def test_reload_activates_directly_or_by_way_of_another_project(client, device):
@@ -129,10 +145,14 @@ def test_a_broken_scene_or_pattern_is_a_debug_loop_until_power_cycled(client, de
                  lambda: client.delete_sound(600)):
         with pytest.raises(DebugFrameError, match=text):
             call()
-    assert 600 in device.sounds and device.projects[9] != EMPTY_PROJECT, "nothing gets through"
+    broken = device.projects[9]
+    assert 600 in device.sounds and broken != EMPTY_PROJECT, "nothing gets through"
     device.power_cycle()
     client.write_project_archive(9, EMPTY_PROJECT)
-    assert client.read_project_archive(9)[0] == EMPTY_PROJECT
+    assert device.projects[9] == broken and device.debug_loop == text, "an empty archive does not take the broken file away"
+    device.power_cycle()
+    client.write_project_archive(9, make_project(scenes=1))
+    assert client.read_project_archive(9)[0] == make_project(scenes=1), "good files over the broken ones do"
 
 
 # ----------------------------------------------------------------------------- faults

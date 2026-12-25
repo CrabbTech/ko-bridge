@@ -1,8 +1,9 @@
 """The EP-133 device layer: epsysex FileClient plus the rules ko-bridge adds.
 
 Every project write checkpoints the slot first, writes, reads back and compares, and runs the activation dance only when
-the comparison holds; otherwise the previous archive is written back. Sound uploads refuse occupied slots unless told
-otherwise; deletes need the acknowledgement string and spare the factory banks; what a slot held is in the library first.
+the slot holds everything that was sent; otherwise the previous archive is written back. The device unpacks an archive into
+the slot, so no write, and no restore, ever removes a file from it (see project.holds). Sound uploads refuse occupied slots
+unless told otherwise; deletes need the acknowledgement string and spare the factory banks; what a slot held is in the library first.
 All FILE I/O is serialized by epsysex's /tmp/ep-device.lock; nothing here parallelizes it. Pad numbering helpers live
 in ko_bridge.project.
 """
@@ -19,11 +20,12 @@ from typing import Any, Callable, Literal, get_args
 from epsysex.compile import compile_project
 from epsysex.fileclient import PROJECTS_NODE_ID, FileClient
 from epsysex.sysex import EP133_PRODUCT
+from epsysex.tar import member_payloads
 
 from . import config as C
 from . import library as L
 from .jobs import check
-from .project import describe, is_whole
+from .project import describe, holds, is_whole, scene_patterns, unpacked
 
 FACTORY_SLOTS = range(1, 600)
 
@@ -105,6 +107,25 @@ def pad_for_note(note: int) -> dict:     # kept for the spike scripts
 def note_for_pad(group: str, pad_number: int) -> int:
     from .project import label_for_member, pad_note
     return pad_note(group, label_for_member(pad_number))
+
+
+def _restore_note(checkpoint: bytes, slot: bytes, left: list[str]) -> str:
+    """What a restore came to, in words: the slot holds everything of the checkpoint, and `left` beyond it."""
+    if slot == checkpoint:
+        return "the slot holds exactly the checkpoint's archive, byte for byte"
+    files = len(member_payloads(checkpoint))
+    out = f"the slot holds every file the checkpoint held, with the same bytes ({files})" if files else "the checkpoint is of an empty project, so it has no file to put back"
+    if not left:
+        return out
+    out += ". A write cannot remove files, so the slot is not emptied or shrunk: the files in left_in_place, which the checkpoint does not have, are still in it"
+    patterns = {name for name in left if name.startswith("patterns/")}
+    playing = patterns & scene_patterns(slot)
+    if patterns:
+        out += (f"; scenes still name {len(playing)} of the {len(patterns)} patterns among them, which play as before" if playing else
+                "; no scene names the patterns among them, so they do not play")
+    if len(patterns) < len(left):
+        out += "; the pads, scenes and settings among them still apply"
+    return out
 
 
 def save_json(path, data) -> None:
@@ -196,10 +217,11 @@ class EP133:
     def write_project(self, project: int, tar: bytes, label: str, reload: bool = True, settle: float = 0.25, base: bytes | None = None,
                       kind: CheckpointKind = "write", checkpoint: Path | None = None) -> dict[str, Any]:
         """Checkpoint, FILE_PUT, read back, compare, activation dance. Returns timings; raises WriteNotVerified, without the
-        activation, when the slot does not read back as written, after putting the previous archive back. `base` is the slot's
-        archive when the caller has just read it (it becomes the checkpoint without a second read), `checkpoint` the file when the
-        caller has saved it too. `kind` "play" marks the bridge's own transient writes during playback, which a restore without
-        a name passes over."""
+        activation, when a member that was sent is missing from the slot or reads back differently, after putting the previous
+        archive back. Members the slot has beyond what was sent stay in it and are named in `left_in_place`; `identical` says
+        whether the slot is byte for byte what was sent. `base` is the slot's archive when the caller has just read it (it becomes
+        the checkpoint without a second read), `checkpoint` the file when the caller has saved it too. `kind` "play" marks the
+        bridge's own transient writes during playback, which a restore without a name passes over."""
         ckpt_s = 0.0
         if base is None:
             base, _meta, ckpt_s = self.read_project(project)
@@ -209,12 +231,14 @@ class EP133:
         except Exception as e:
             raise WriteNotVerified(f"the write to project {project} could not be finished and checked ({type(e).__name__}: {e}): the slot may hold a part of an archive, "
                                    f"and the device was not reloaded onto it. Its previous archive is the checkpoint {ckpt}; restore_checkpoint with that path puts it back") from e
-        if after != tar:
+        held, left = holds(after, tar)
+        if not held:
             self._take_back(project, label, base, ckpt, after, len(tar), settle)
         result: dict[str, Any] = {"project": project, "label": label, "checkpoint": str(ckpt), "checkpoint_bytes": len(base),
                                   "checkpoint_seconds": round(ckpt_s, 2), "bytes": len(tar), "write_seconds": round(write_s, 2),
                                   "write_kbps": round(len(tar) / 1024 / write_s, 1) if write_s else None,
-                                  "readback_seconds": round(read_s, 2), "readback_bytes": len(after), "identical": True}
+                                  "readback_seconds": round(read_s, 2), "readback_bytes": len(after), "identical": after == tar,
+                                  **({"left_in_place": left} if left else {})}
         if reload:
             t0 = time.monotonic()
             try:
@@ -235,18 +259,22 @@ class EP133:
         saved = f"The previous archive is the checkpoint {ckpt}, what was read back is {path}"
         try:
             after, _write_s, _read_s = self._write_and_read_back(project, previous, settle)
-            trouble = None if after == previous else f"that read back differently too, {len(after)} B"
+            held, left = holds(after, previous)
+            trouble = None if held else f"that read back differently too, {len(after)} B"
         except Exception as e:
             trouble = f"{type(e).__name__}: {e}"
         if trouble is None:
-            raise WriteNotVerified(f"{what}. The slot is back on its previous archive, verified. {saved}")
+            back = "is back on its previous archive, verified" if not left else (
+                f"holds every file of its previous archive again, verified; what the failed write added cannot be removed, is still in it and may be damaged: {', '.join(left)}")
+            raise WriteNotVerified(f"{what}. The slot {back}. {saved}")
         raise WriteNotVerified(f"{what}. Writing the previous archive back was not verified either ({trouble}): the state of the slot is unknown. {saved}; "
                                "restore_checkpoint with the checkpoint's path tries again")
 
     def restore_checkpoint(self, project: int, path: str | Path | None = None) -> dict[str, Any]:
         """Write a checkpoint TAR back into `project`: the file named, or the slot's newest checkpoint of kind "write", which
-        is its state before the last write the agent asked for. The restore's own checkpoint is of kind "restore", so asking
-        again gives the same state. Nothing is written when the slot holds exactly that archive already."""
+        was saved before the last write the agent asked for. The slot then holds every file of the checkpoint again; files added
+        since stay (`left_in_place`), and `note` says what that means. The restore's own checkpoint is of kind "restore", so
+        asking again gives the same state. Nothing is written when the slot holds everything the checkpoint holds already."""
         if path is None:
             cps = self.checkpoints(project, "write")
             if not cps:
@@ -258,10 +286,17 @@ class EP133:
         m = _CHECKPOINT.fullmatch(Path(path).stem)
         restored = {"restored_from": str(path), "restored": {"label": m[3] if m else Path(path).stem, "time": m[1] if m else None}}
         current, _meta, _seconds = self.read_project(project)
-        if current == tar:
-            return {"project": project, "changed": False, "identical": True, **restored,
-                    "note": "the slot already held exactly this archive: nothing was written and nothing changed"}
-        return {**self.write_project(project, tar, "restore", base=current, kind="restore"), "changed": True, **restored}
+        held, left = holds(current, tar)
+        if held:
+            return {"project": project, "changed": False, "identical": current == tar, **({"left_in_place": left} if left else {}), **restored,
+                    "note": f"nothing was written and nothing changed: {_restore_note(tar, current, left)}"}
+        lacking = scene_patterns(tar) - set(member_payloads(tar)) - set(member_payloads(current) if is_whole(current) else ())
+        if lacking:
+            raise ValueError(f"{path} was not written: its scenes name patterns that neither it nor the slot holds ({', '.join(sorted(lacking))}), "
+                             "which would put the device into a debug loop until it is power-cycled")
+        result = self.write_project(project, tar, "restore", base=current, kind="restore")
+        left = result.get("left_in_place", [])
+        return {**result, "changed": True, **restored, "note": _restore_note(tar, tar if result["identical"] else unpacked(current, tar), left)}
 
     def compile(self, doc: dict, base: bytes) -> bytes:
         return compile_project(doc, base_archive=base)

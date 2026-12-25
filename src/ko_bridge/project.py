@@ -22,7 +22,7 @@ from typing import Any, Literal
 
 from epsysex.compile import (SCENE_CHUNK_SIZE, SCENE_CURSOR_OFFSET, SCENE_HEADER_SIZE, SCENES_SIZE, SONG_ENTRIES_OFFSET, SONG_LENGTH_OFFSET,
                              compile_project)
-from epsysex.tar import iter_members, member_payloads, patch_member_in_place, tar_padding
+from epsysex.tar import build_archive, iter_members, member_payloads, patch_member_in_place, tar_padding
 from pydantic import BaseModel, Field
 
 PPQN = 96
@@ -211,7 +211,7 @@ class ProjectSpec(BaseModel):
     scene: SceneSpec | None = Field(default=None, description="point scene 1 at these patterns for the groups named; every other scene, the song and the cursor stay. With neither `scene` nor `scenes` the scenes stay as they are, also when patterns are written (a slot without any scene gets scene 1 from them)")
     scenes: list[SceneSpec] = Field(default=[], description="scenes 1..N in order (an arrangement); REPLACES the whole scene list, so scenes beyond N are removed; overrides `scene`")
     song: list[int] = Field(default=[], description="song order as 1-based scene numbers, played by the device's own song mode (left out, it stays; [1] when `scenes` is given)")
-    current_scene: int | None = Field(default=None, ge=1, le=99, description="the scene external MIDI START plays (left out, it stays; 1 when `scenes` is given)")
+    current_scene: int | None = Field(default=None, ge=1, le=99, description="the scene cursor: the scene an external MIDI START plays (left out, it stays; 1 when `scenes` is given)")
     fader_bases: list[FaderBase] = Field(default=[], description="group fader base positions and assignment (settings member)")
     fx: FxSpec | None = None
 
@@ -369,6 +369,42 @@ def is_whole(tar: bytes) -> bool:
     return len(tar) - end >= 1024 and not any(tar[end:])
 
 
+# The device unpacks an archive into the slot: it writes the members the archive has and keeps those it lacks (measured
+# 2026-12-24: 10,752 B written over 61,952 B read back at 58,880 B, with the patterns the archive did not hold still there).
+
+def _members(tar: bytes) -> dict[str, bytes | None]:
+    """Every member's payload by name; None for a directory."""
+    return {name: None if kind == "5" else tar[start: start + size] for name, start, size, kind in iter_members(tar)}
+
+
+def holds(slot: bytes, wanted: bytes) -> tuple[bool, list[str]]:
+    """Whether a slot that reads back as `slot` holds everything the archive `wanted` holds, each member with the same bytes, and
+    the names of the members the slot has beyond those. A read-back that is not a whole archive holds nothing for certain."""
+    if slot == wanted:
+        return True, []
+    try:
+        if not is_whole(slot):
+            return False, []
+        have, want = _members(slot), _members(wanted)
+    except ValueError:              # a header that cannot be read
+        return False, []
+    return all(name in have and have[name] == payload for name, payload in want.items()), [name for name in have if name not in want]
+
+
+def unpacked(slot: bytes, sent: bytes) -> bytes:
+    """What the slot holds after the device has unpacked the archive `sent` into it."""
+    have, new = _members(slot), _members(sent)
+    if set(have) <= set(new):
+        return sent
+    return build_archive([{"name": name, "type": "5"} if payload is None else {"name": name, "payload": payload} for name, payload in {**have, **new}.items()])
+
+
+def scene_patterns(tar: bytes) -> set[str]:
+    """The pattern members that the archive's scenes name, whether it has them or not."""
+    sc, defined = _scenes_member(tar)
+    return {f"patterns/{g}{ref:02d}" for n in defined for g, ref in zip("abcd", sc[_scene_at(n): _scene_at(n) + 4]) if ref}
+
+
 def _scene_at(number: int) -> int:
     """Where the six bytes of a scene (four pattern references, time signature) start in the scenes member."""
     return SCENE_HEADER_SIZE + (number - 1) * SCENE_CHUNK_SIZE
@@ -399,17 +435,23 @@ def _song(sc: bytes) -> bytes:
     return sc[SONG_ENTRIES_OFFSET: SONG_ENTRIES_OFFSET + sc[SONG_LENGTH_OFFSET]] if sc else b""
 
 
-def scene_in_front(tar: bytes, scene: int) -> bytes:
-    """The archive with `scene` copied over scene 1 and the cursor on 1, every other byte as it is.
+def scene_cursor(tar: bytes) -> int | None:
+    """The cursor byte of the scenes member, None when there is none."""
+    sc, _defined = _scenes_member(tar)
+    return sc[SCENE_CURSOR_OFFSET] if sc else None
 
-    Measured 2026-10-16: with the device on its normal screen, external START played scene 1 regardless of the cursor byte
-    (earlier the same day the cursor did select the scene), so both are set."""
-    sc, defined = _scenes_member(tar)
+
+def need_scene(tar: bytes, scene: int) -> None:
+    """Raises when the archive does not define the scene."""
+    _sc, defined = _scenes_member(tar)
     if scene not in defined:
         raise ValueError(f"there is no scene {scene} (defined: {', '.join(map(str, defined)) or 'none'})")
-    out = bytearray(sc)
-    out[_scene_at(1): _scene_at(2)] = sc[_scene_at(scene): _scene_at(scene + 1)]
-    out[SCENE_CURSOR_OFFSET] = 1
+
+
+def with_cursor(tar: bytes, scene: int) -> bytes:
+    """The archive with the scene cursor on `scene`, every other byte as it is."""
+    out = bytearray(_scenes_member(tar)[0])
+    out[SCENE_CURSOR_OFFSET] = scene
     return patch_member_in_place(tar, "scenes", bytes(out))
 
 
@@ -421,8 +463,9 @@ def time_signature_note(desc: dict[str, Any], numbers) -> str | None:
 
 
 def changes(base: bytes, new: bytes) -> dict[str, Any]:
-    """What a write does to the slot, from comparing what the two archives hold; only what differs is listed."""
-    before, after = describe(base), describe(new)
+    """What writing the archive `new` does to a slot that holds `base`, from comparing what the slot holds before and after the device
+    has unpacked it; only what differs is listed."""
+    before, after = describe(base), describe(unpacked(base, new))
     out: dict[str, Any] = {}
 
     def differs(key: str, a: Any, b: Any) -> None:
@@ -665,7 +708,7 @@ def referenced_slots(spec: ProjectSpec) -> set[int]:
 
 
 def expected_events(spec_or_desc: dict[str, Any], bpm: float, bars_window: int) -> list[dict[str, Any]]:
-    """Note events of scene 1's patterns, repeated through `bars_window` bars, with their nominal times at `bpm`
+    """Note events of the patterns of the scene under the view's cursor, repeated through `bars_window` bars, with their nominal times at `bpm`
     (from a describe() view)."""
     desc = spec_or_desc
     refs = next((s["patterns"] for s in desc.get("scenes", []) if s["scene"] == desc.get("scene_cursor", 1)), None)

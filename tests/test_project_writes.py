@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 from epsysex.sysex import EPSysExError
-from epsysex.tar import member_payloads, patch_member_in_place
+from epsysex.tar import build_archive, member_payloads, patch_member_in_place
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import project as PJ
 from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133, WriteNotVerified, checkpoint_kind
 
-from .virtual_ep133 import EMPTY_PROJECT, make_project
+from .virtual_ep133 import EMPTY_PROJECT, flip_last_file, make_project
 
 CURSOR, SONG = 7 + 99 * 6 + 3, 7 + 99 * 6 + 11        # offsets in the scenes member: the cursor byte, the song's length and entries
 HIT = {"pad": ".", "step": 0}
@@ -115,13 +115,13 @@ def test_a_gap_in_the_scenes_loses_nothing(gapped):
     assert _scenes(_compiled({"patterns": [{"group": "C", "number": 9}]}, gapped)[0]) == old
     new = _scenes(_compiled({"scene": {"patterns": {"D": 3}}}, gapped)[0])
     assert [i for i in range(712) if new[i] != old[i]] == [_chunk(1) + 3]
-    front = _scenes(PJ.scene_in_front(gapped, 3))
-    assert front[_chunk(1):_chunk(2)] == old[_chunk(3):_chunk(4)] and front[_chunk(2):] == old[_chunk(2):]
+    moved = _scenes(PJ.with_cursor(gapped, 3))
+    assert [i for i in range(712) if moved[i] != old[i]] == [CURSOR] and moved[CURSOR] == 3
     for spec in ({"song": [2]}, {"current_scene": 2}):
         with pytest.raises(ValueError, match=r"names scene 2, .* \(1, 3\)"):
             _compiled(spec, gapped)
     with pytest.raises(ValueError, match=r"there is no scene 2 \(defined: 1, 3\)"):
-        PJ.scene_in_front(gapped, 2)
+        PJ.need_scene(gapped, 2)
 
 
 def test_reading_the_scene_list_refuses_a_gap(song, gapped):
@@ -162,6 +162,32 @@ def test_the_account_reports_what_happened_and_not_what_was_asked(song):
     assert _compiled({"fader_bases": [{"group": "A", "parameter": "level", "value": 0.2}]}, once)[1]["fader_bases"] == {"before": {}, "after": {"A": {"level": 0.2}}}
 
 
+def test_the_account_is_of_what_the_slot_holds_after_the_write(song):
+    """The device keeps what an archive lacks, so nothing of that is lost."""
+    assert PJ.changes(song, EMPTY_PROJECT) == {"scenes": {"before": 3, "after": 3}}
+    account = PJ.changes(song, make_project(scenes=1, song=[1], current_scene=1, bpm=100.0))
+    assert account == {"scenes": {"before": 3, "after": 1, "removed": [2, 3]}, "song": {"before": [3, 1, 2], "after": [1]},
+                       "scene_cursor": {"before": 2, "after": 1}, "bpm": {"before": 126.0, "after": 100.0}}
+    assert set(PJ.describe(PJ.unpacked(song, make_project(scenes=1)))["patterns"]) == {f"{g}0{n}" for g in "ABCD" for n in (1, 2, 3)}
+
+
+def test_whether_a_slot_holds_an_archive(song):
+    more = _compiled({"patterns": [{"group": "C", "number": 9, "events": [HIT]}]}, song)[0]
+    assert PJ.holds(song, song) == (True, []) and PJ.holds(more, song) == (True, ["patterns/c09"])
+    assert PJ.holds(song, more) == (False, []) and PJ.holds(flip_last_file(more), song)[0] is False
+    assert PJ.holds(song, EMPTY_PROJECT) == (True, list(member_payloads(song)))
+    for broken in (more[:-1] + b"\1", more[: len(more) // 2], b"", b"\xff" * 2048):
+        assert PJ.holds(broken, song)[0] is False, "not a whole archive"
+
+
+def test_write_pattern_says_which_scene_the_cursor_is_on(virtual_device, song):
+    pattern = {"group": "C", "number": 9, "events": [HIT]}
+    assert "cursor is on scene 1, so play_pattern() plays" in srv.write_pattern(1, pattern, wait=True)["scene_note"]
+    virtual_device.projects[1] = song
+    assert "cursor is on scene 2, which play_pattern() plays: play_pattern(scene=1) plays" in srv.write_pattern(1, pattern, wait=True)["scene_note"]
+    assert "scene_note" not in srv.write_pattern(1, pattern, set_scene=False, wait=True)
+
+
 def test_the_results_stay_short(virtual_device):
     ids = [(g, n) for g in "ABCD" for n in range(1, 9)][:30]
     patterns = [{"group": g, "number": n, "bars": 2, "events": [{"pad": p, "step": s} for s in range(32) for p in (".", "0", "1")]} for g, n in ids]
@@ -186,11 +212,31 @@ def test_a_differing_readback_takes_the_write_back(virtual_device, isolated):
     assert virtual_device.projects[1] == previous and "reload_project" not in virtual_device.names()
     sent = [c["data"] for c in virtual_device.calls("write_project_archive")]
     saved, = _readbacks(isolated)
-    assert len(sent) == 2 and sent[1] == previous and saved.read_bytes() == sent[0][:-1] + bytes([sent[0][-1] ^ 0xFF])
+    assert len(sent) == 2 and sent[1] == previous and saved.read_bytes() == flip_last_file(sent[0])
     ckpt, = srv.list_checkpoints(1, kind=None)
     assert "back on its previous archive, verified" in str(ex.value) and str(saved) in str(ex.value) and ckpt["path"] in str(ex.value)
     with pytest.raises(ToolError, match="checkpoints live under"):
         srv.restore_checkpoint(1, str(saved))
+
+
+@pytest.mark.parametrize("change", [flip_last_file, lambda tar: tar[:-1] + b"\1", lambda tar: tar[: len(tar) // 2],
+                                    lambda tar: build_archive([{"name": n, "payload": p} for n, p in member_payloads(tar).items() if n != "patterns/c09"])],
+                         ids=["a byte of a file", "the end mark", "cut short", "a file missing"])
+def test_after_a_failed_check_the_previous_files_are_back_and_what_was_added_is_named(virtual_device, song, change):
+    virtual_device.projects[1] = song
+    virtual_device.alter_readback(project=1, change=change)
+    with pytest.raises(ToolError, match="read back differently.*every file of its previous archive again, verified.*still in it and may be damaged: patterns/c09") as ex:
+        srv.write_pattern(1, {"group": "C", "number": 9, "events": [HIT]}, bpm=99, wait=True)
+    files = member_payloads(virtual_device.projects[1])
+    assert set(files) - set(member_payloads(song)) == {"patterns/c09"} and {n: files[n] for n in member_payloads(song)} == member_payloads(song)
+    assert srv.list_checkpoints(1)[0]["path"] in str(ex.value) and "reload_project" not in virtual_device.names()
+
+
+def test_a_write_is_accepted_when_the_slot_holds_more_than_was_sent(virtual_device):
+    previous, tar = virtual_device.projects[1], make_project(scenes=2)
+    r = EP133().write_project(1, tar, "own")
+    assert r["left_in_place"] == [f"patterns/{g}03" for g in "abcd"] and r["identical"] is False and "reload" in r
+    assert member_payloads(virtual_device.projects[1]) == {**member_payloads(previous), **member_payloads(tar)}
 
 
 @pytest.mark.parametrize("fault", ["raises", "differs"])
@@ -269,8 +315,9 @@ def test_two_checkpoints_in_one_second_are_two_files_in_order(virtual_device, mo
         ep.write_project(9, tar, "zyx"[i % 3])
     saved = ep.checkpoints(9)
     assert [Path(c["path"]).read_bytes() for c in saved] == [first, *archives[:3]] and [c["label"][-1] for c in saved] == list("zyxz")
-    ep.restore_checkpoint(9)
-    assert virtual_device.projects[9] == archives[2]
+    r = ep.restore_checkpoint(9)
+    assert r["restored_from"] == saved[-1]["path"] and _scenes(virtual_device.projects[9]) == _scenes(archives[2])
+    assert r["left_in_place"] == [f"patterns/{g}04" for g in "abcd"], "scene 4 is gone, its patterns are not"
 
 
 def test_a_clock_that_was_set_back_does_not_change_the_order(virtual_device, monkeypatch):
@@ -308,21 +355,56 @@ def test_a_restore_stays_at_the_state_before_the_last_write_until_there_is_a_new
     b = srv.write_project(1, {"bpm": 91}, wait=True)
     after_b = virtual_device.projects[1]
     ep = EP133()
-    ep.write_project(1, PJ.scene_in_front(after_b, 2), "front-2", kind="play")        # what playing a scene leaves in the folder
-    ep.write_project(1, after_b, "scenes-restore", kind="play")
+    ep.write_project(1, PJ.with_cursor(after_b, 2), "cursor-2", kind="play")          # what playing a scene leaves in the folder
+    ep.write_project(1, after_b, "cursor-1", kind="play")
     for n in range(3):
         r = srv.restore_checkpoint(1)
         assert virtual_device.projects[1] == before_b and r["restored_from"] == b["checkpoint"] and r["restored"]["label"] == "before-write"
         assert r["changed"] is (n == 0) and r["identical"] is True
     assert "nothing changed" in r["note"]
     assert [c["kind"] for c in srv.list_checkpoints(1, kind=None)] == ["write", "write", "play", "play", "restore"], "an empty restore leaves none"
-    assert [Path(c["path"]).name[15:] for c in srv.list_checkpoints(1, kind="play")] == ["-P01-play-front-2.tar", "-P01-play-scenes-restore.tar"]
+    assert [Path(c["path"]).name[15:] for c in srv.list_checkpoints(1, kind="play")] == ["-P01-play-cursor-2.tar", "-P01-play-cursor-1.tar"]
     undo, = srv.list_checkpoints(1, kind="restore")
     srv.restore_checkpoint(1, undo["path"])
     assert virtual_device.projects[1] == after_b, "a restore is undone by name"
     srv.write_project(1, {"bpm": 92}, wait=True)
     srv.restore_checkpoint(1)
     assert virtual_device.projects[1] == after_b
+
+
+def test_a_restore_puts_everything_back_and_names_what_was_added(virtual_device, song):
+    virtual_device.projects[1] = song
+    srv.write_project(1, {"bpm": 90, "pads": [{"group": "A", "pad": ".", "slot": 600}], "scenes": [{"patterns": {"C": 9}}], "fx": {"type": "delay"},
+                          "patterns": [{"group": "A", "number": 1, "events": [HIT, HIT]}, {"group": "C", "number": 9, "events": [HIT]}]}, wait=True)
+    added = member_payloads(virtual_device.projects[1])["patterns/c09"]
+    r = srv.restore_checkpoint(1)
+    assert member_payloads(virtual_device.projects[1]) == {**member_payloads(song), "patterns/c09": added}
+    assert (r["changed"], r["identical"], r["left_in_place"]) == (True, False, ["patterns/c09"])
+    assert "holds every file the checkpoint held, with the same bytes" in r["note"] and "cannot remove files" in r["note"]
+    assert "no scene names the patterns among them, so they do not play" in r["note"] and "byte for byte" not in r["note"] and "still apply" not in r["note"]
+    done = len(virtual_device.calls("write_project_archive"))
+    again = srv.restore_checkpoint(1)
+    assert (again["changed"], again["identical"], again["left_in_place"]) == (False, False, ["patterns/c09"]) and "nothing changed" in again["note"]
+    assert len(virtual_device.calls("write_project_archive")) == done
+
+
+def test_restoring_the_empty_archive_does_not_claim_an_emptied_slot(virtual_device):
+    srv.write_project(9, {"patterns": [{"group": "C", "number": 1, "events": [HIT]}], "pads": [{"group": "C", "pad": ".", "slot": 600}]}, wait=True)
+    held = virtual_device.projects[9]
+    r = srv.restore_checkpoint(9)
+    assert virtual_device.projects[9] == held and len(virtual_device.calls("write_project_archive")) == 1
+    assert (r["changed"], r["identical"], r["left_in_place"]) == (False, False, list(member_payloads(held)))
+    assert "empty project, so it has no file to put back" in r["note"] and "not emptied" in r["note"] and "scenes still name 4 of the 4 patterns" in r["note"]
+
+
+def test_a_restore_whose_scenes_name_a_pattern_nobody_has_is_refused(virtual_device, song):
+    ep = EP133()
+    path = ep.checkpoint_of(1, _patched(song, (_chunk(2) + 1, b"\x4d")), "bad")
+    with pytest.raises(ToolError, match=r"was not written: its scenes name patterns that neither it nor the slot holds \(patterns/b77\)"):
+        srv.restore_checkpoint(1, str(path))
+    assert virtual_device.calls("write_project_archive") == [] and virtual_device.debug_loop is None
+    srv.write_pattern(1, {"group": "B", "number": 77, "events": [HIT]}, set_scene=False, wait=True)
+    assert srv.restore_checkpoint(1, str(path))["changed"] is True and virtual_device.debug_loop is None, "the slot has it now"
 
 
 def test_a_refused_write_does_not_move_what_a_restore_goes_back_to(virtual_device):

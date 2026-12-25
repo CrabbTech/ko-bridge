@@ -3,14 +3,14 @@ import pytest
 
 from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133
-from ko_bridge.project import describe
+from ko_bridge.project import describe, holds
 
 pytestmark = pytest.mark.device
 
 
 @pytest.fixture(scope="module")
 def before(scratch):
-    """The scratch slot's archive before the module, restored afterwards."""
+    """The scratch slot's archive before the module, written back afterwards (a pattern the module added stays in the slot)."""
     ep = EP133(lock_owner="ko-bridge tests")
     path, data, _s = ep.checkpoint(scratch, "before-tests")
     yield data
@@ -41,12 +41,14 @@ def test_write_pattern_and_restore(scratch, before):
         cps = srv.list_checkpoints(scratch)
         assert cps and cps[-1]["label"].startswith("before-C02")
         restored = srv.restore_checkpoint(scratch)
-        assert restored["identical"] is True and restored["changed"] is True and restored["restored"]["label"].startswith("before-C02")
-        assert EP133().read_project(scratch)[0] == before, "the slot holds the saved archive again, byte for byte"
+        assert restored["changed"] is True and restored["restored"]["label"].startswith("before-C02")
+        held, left = holds(EP133().read_project(scratch)[0], before)
+        assert held and left == restored.get("left_in_place", []), "the slot holds everything of the saved archive again"
+        assert "patterns/c02" in left or "C02" in old["patterns"], "a pattern that was added stays, and is named"
         assert srv.restore_checkpoint(scratch)["changed"] is False, "asking again stays there"
     finally:
         ep = EP133(lock_owner="ko-bridge tests")
-        if ep.read_project(scratch)[0] != before:
+        if not holds(ep.read_project(scratch)[0], before)[0]:
             ep.write_project(scratch, before, "after-failed-test", reload=True)
 
 

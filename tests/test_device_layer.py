@@ -232,7 +232,7 @@ def test_every_project_write_saves_the_previous_archive_first(virtual_device, is
 
 
 def test_an_archive_the_caller_has_read_becomes_the_checkpoint(virtual_device):
-    ep, previous, tar = EP133(), virtual_device.projects[1], make_project(scenes=1)
+    ep, previous, tar = EP133(), virtual_device.projects[1], make_project(scenes=4)
     r = ep.write_project(1, tar, "own", base=previous)
     assert Path(r["checkpoint"]).read_bytes() == previous and r["identical"] and virtual_device.projects[1] == tar
     assert virtual_device.names() == ["write_project_archive", "read_project_archive", "reload_project"], "no second read before the write"
@@ -329,7 +329,7 @@ def test_restore_refuses_a_path_outside_the_checkpoint_folder(virtual_device, is
 def test_restore_without_a_name_undoes_the_last_write_of_that_slot(virtual_device):
     srv.write_project(9, {"pads": [PAD]}, wait=True)
     before_last = virtual_device.projects[9]
-    srv.write_project(9, {"pads": [{**PAD, "pad": "2"}]}, wait=True)
+    srv.write_project(9, {"pads": [{**PAD, "amplitude": 50}]}, wait=True)
     srv.write_project(1, {"bpm": 99}, wait=True)                       # a newer checkpoint, of another slot
     r = srv.restore_checkpoint(9)
     assert r["identical"] and virtual_device.projects[9] == before_last != EMPTY_PROJECT
@@ -421,13 +421,15 @@ def test_write_pattern_without_set_scene_leaves_the_scenes_alone(virtual_device)
 
 def test_restoring_twice_without_a_name_stays_at_the_state_before_the_last_write(virtual_device):
     srv.write_project(9, {"pads": [PAD]}, wait=True)
-    before_b = virtual_device.projects[9]
-    srv.write_project(9, {"pads": [{**PAD, "pad": "2"}]}, wait=True)
-    after_b = virtual_device.projects[9]
-    srv.restore_checkpoint(9)
+    before_b = member_payloads(virtual_device.projects[9])
+    srv.write_project(9, {"pads": [{**PAD, "amplitude": 50}, {**PAD, "pad": "2"}]}, wait=True)
+    after_b = member_payloads(virtual_device.projects[9])
+    r = srv.restore_checkpoint(9)
     first = virtual_device.projects[9]
-    srv.restore_checkpoint(9)
-    assert after_b != before_b and [first == before_b, virtual_device.projects[9] == before_b] == [True, True]
+    again = srv.restore_checkpoint(9)
+    assert member_payloads(first) == {**before_b, "pads/a/p08": after_b["pads/a/p08"]} and virtual_device.projects[9] == first
+    assert r["left_in_place"] == again["left_in_place"] == ["pads/a/p08"] and "the pads, scenes and settings among them still apply" in r["note"]
+    assert (r["changed"], again["changed"], r["identical"]) == (True, False, False)
 
 
 def test_a_restore_without_a_name_never_takes_a_failed_readback(virtual_device):
