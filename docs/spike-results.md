@@ -352,7 +352,9 @@ project 8 in play mode key; the device's USB audio recorded on the Mac; pitch re
    So the filter is open at X 0.5, a low-pass below it and a high-pass above it. CC 13 at 1, 64 and 127, with CC 12 at 40, gave centroids
    of 1778, 2298 and 2831 Hz.
 2. **The device stores those moves in the project.** After CC 12 = 64 and CC 13 = 127 the project's fx_settings read back with the
-   filter's X = 0.504 and Y = 1.0, where 0.5 and 0.2 had been written: value/127.
+   filter's X = 0.504 and Y = 1.0, where 0.5 and 0.2 had been written: close to value/127, not exactly. In the check below CC 13 = 25
+   was stored as 0.1953 and 102 as 0.8047, where value/127 gives 0.1969 and 0.8031. A tool's `effect.left` reports value/127, so it
+   can be 0.002 off what the project holds.
 3. **CC 12 = 0 and CC 13 = 0 are knob moves too.** After the bridge's reset of the controllers, which sent them, the filter that had
    been written at X 1.0 played at a centroid of 1050 Hz and -45.9 dBFS, and stayed so for the following plays. `panic` and the end of
    clock automation sent the same messages and so changed the project's effect. None of them sends CC 12 or 13 any more; a tool that
@@ -372,6 +374,16 @@ project 8 in play mode key; the device's USB audio recorded on the Mac; pitch re
    files pads/a/p10, settings, fx_settings read back as fx_settings, pads/a/p10, settings, each byte for byte the same, 7,168 B both. The
    order is the byte order of the full names, directories included; all 436 project archives read from this device since October have
    it. The bridge compared the whole archives, called this a failed write and took it back. It now compares file by file.
+
+**The new code on the instrument, through the tools (2026-12-25, project 8, all put back afterwards).** A write that added effect
+settings to project 8 while it was not active was verified with `same_files` and loaded. `panic` left the stored filter at X 0.5,
+Y 0.2. `play_notes` with fx_x 0.1 and then 0.9 moved the centroid from 2032 to 624 to 4600 Hz and sent the knobs back (stored 0.5039,
+0.1953). `assign_pads(keep_unset=True)` with cents 30 changed byte 26 alone and played +30.7 cents; cents -30 wrote pitch -1 and 70
+and played -31.3. With the pad on channel 2, bend 1.0 and -0.5 gave +199.8 and -100.1 cents and the next note was centred again.
+`load_sound` put a stretch of a take into a slot and onto a pad in one call. `play_pattern` with fx_x 0.1 at step 6 played the first
+hit at 2029 Hz and the second at 689. A first run of this check stopped when a file request made half a second after `panic` timed
+out; with three seconds between them it did not. Whether `panic` was the cause was not established. The stuck-audio warning fires
+on a held, steady test tone, which is a false alarm.
 
 Not measured: CC 12 and 13 on a channel other than 1; what the other five effects do with X and Y beyond the names of their knobs;
 whether sustain and bend act in the device's own keys mode; a pad whose own channel is also the device's.
