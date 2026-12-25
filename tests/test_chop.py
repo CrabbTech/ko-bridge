@@ -13,9 +13,7 @@ from ko_bridge import server as srv
 from ko_bridge.ep133 import DELETE_ACK, EP133
 from ko_bridge.project import STEP_TICKS, NoteEvent, PatternSpec, ProjectSpec, SceneSpec
 
-from .conftest import needs_device
-
-pytestmark = needs_device
+pytestmark = pytest.mark.device
 
 # Factory "sitar one shot" (docs/library-catalog.md): 3.3 s stereo with a bright attack and a long decay, so the grid chops
 # start with high-band transients, the loudest and quietest grid slices sit ~36 dB apart (the choke check) and the pickup
@@ -57,14 +55,15 @@ def chopped(scratch, tmp_path_factory):
                            patterns=[PatternSpec(group=GROUP, number=1, bars=BARS, events=state["events"]),
                                      PatternSpec(group="A", number=1, bars=1), PatternSpec(group="B", number=1, bars=1),
                                      PatternSpec(group="D", number=1, bars=1)],
-                           scene=SceneSpec(patterns={"A": 1, "B": 1, GROUP: 1, "D": 1}))
+                           scenes=[SceneSpec(patterns={"A": 1, "B": 1, GROUP: 1, "D": 1})])
         state["pattern_write"] = srv.write_project(scratch, spec, reload=True, wait=True)
         yield state
     finally:
         ep.write_project(scratch, before, "after-chop-tests", reload=True)
         now = {int(n["id"]) for n in ep.list_sounds()}
         if upload_slot in now and upload_slot not in occupied:
-            srv.delete_sound(upload_slot, acknowledge=DELETE_ACK.format(slot=upload_slot))
+            gone = srv.delete_sound(upload_slot, acknowledge=DELETE_ACK.format(slot=upload_slot))
+            srv.forget_sound(gone["kept_copy"]["library_id"], delete_file=True)
         if active_before and active_before != scratch:
             ep.select_project(active_before)
 
@@ -89,7 +88,7 @@ def test_chop_pads_share_one_slot_and_trims_stay_inside_the_sample(chopped, scra
     assert pads[-1]["time_mode"] == "reverse" and all(p["time_mode"] == "off" for p in pads[:-1])
     # the device kept every pad as written: an over-long trim would have been reset to the whole sample and the readback would differ
     assert res["project_write"]["identical"] is True, res["project_write"]
-    desc = srv.describe_project(scratch)
+    desc = srv.describe_project(scratch, pads=GROUP)
     for p in pads:
         dev = desc["pads"][f"{GROUP}:{p['pad']}"]
         assert (dev["slot"], dev["trim_start"], dev["trim_end"], dev["time_mode"], dev["choke"]) == \
@@ -150,7 +149,7 @@ def test_clocked_chops_grade_on_the_high_band(chopped):
     r = srv.play_pattern(bpm=BPM, bars=BARS, record=True, name="test-chop-pattern", wait=True)
     assert r["midi_note_ons"] >= 8, "no notes came back: set MIDI clock to receive (SHIFT+ERASE, 1 0 1, MAIN) and retry"
     assert "warning" not in r and "warning" not in r["take"], (r.get("warning"), r["take"].get("warning"))
-    grade = r["grade"]
+    grade = srv.get_take(r["take"]["take_id"], detail=True)["grade"]
     assert grade["expected"] == 8, grade
     high = [e for e in grade["events"] if e["band"] == "high"]
     low = [e for e in grade["events"] if e["band"] == "low"]

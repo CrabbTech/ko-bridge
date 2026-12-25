@@ -3,9 +3,7 @@ import pytest
 
 from ko_bridge import server as srv
 
-from .conftest import needs_device
-
-pytestmark = needs_device
+pytestmark = pytest.mark.device
 
 
 def test_render_one_position(scratch):

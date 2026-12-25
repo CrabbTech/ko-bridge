@@ -20,3 +20,8 @@ secrets.env
 
 # the two deterministic test samples (regenerate with scripts/make_test_wavs.py) are small enough to keep
 !assets/*.wav
+
+# Teenage Engineering's documentation is fetched locally and never committed (see docs/reference/README.md)
+docs/reference/ep-133-guide*.txt
+docs/reference/ep-133-guide-html/
+docs/reference/*.pdf

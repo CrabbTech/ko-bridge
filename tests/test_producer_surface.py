@@ -1,11 +1,10 @@
 """The producer layer's surface without the device or the cloud: the secrets loader's rules, the Lyria response parsing
-against an Interaction built from a real WAV, the labelled no-model paths, the request schemas google-genai accepts, the
+against an Interaction built from a real WAV, the critique's labelled no-model path, the request schemas google-genai accepts, the
 trim default of a pad, and what a client sees when Lyria is unavailable. Nothing here spends money or touches the EP-133."""
 import base64
-import glob
 import io
 import json
-import os
+from types import SimpleNamespace
 
 import anyio
 import numpy as np
@@ -17,6 +16,8 @@ from ko_bridge import config as C
 from ko_bridge import gemini_producer as GP
 from ko_bridge import project as PJ
 from ko_bridge import server as srv
+
+from .virtual_ep133 import make_project
 
 genai = pytest.importorskip("google.genai", reason="the gemini extra is not installed (uv sync --extra gemini)")
 from google.genai import interactions as I  # noqa: E402
@@ -73,18 +74,70 @@ def test_lyria_audio_block_and_trim():
         GP._audio_bytes(I.AudioContent.model_validate({"type": "audio", "mime_type": "audio/wav"}))
 
 
-def test_without_a_key_lyria_raises_and_the_other_paths_say_no_model(no_key, tmp_path):
+def test_without_a_key_lyria_raises_and_the_critique_says_no_model(no_key, tmp_path):
     with pytest.raises(GP.GeminiUnavailable, match="GEMINI_API_KEY"):
         GP.generate_lyria_stem("soul loop", bpm=90, bars=2)
-    plan, model = GP.compile_beat_with_gemini("Houston screw", bpm=68, bars=2)
-    assert model == GP.HEURISTIC_COMPILER and plan.bars == 2 and plan.drums
     wav, sr = _wav_bytes()
     take = tmp_path / "take.wav"
     take.write_bytes(wav)
     crit = GP.critique_take_with_gemini(str(take))
-    assert crit["model"] == GP.DSP_CRITIC and crit["note"] == GP.NO_KEY_NOTE and 1 <= crit["critique"]["overall_score"] <= 100
-    assert GP.critique_take_with_gemini(str(take), use_gemini=False)["note"] == GP.NO_MODEL_REQUESTED_NOTE
+    assert crit["model"] == GP.DSP_CRITIC and crit["note"] == GP.NO_KEY_NOTE
+    asked = GP.critique_take_with_gemini(str(take), use_gemini=False, grade_report={"expected": 4, "matched": 4})
+    assert asked["note"] == GP.NO_MODEL_REQUESTED_NOTE and asked["dsp"]["onset_grade"] == {"expected": 4, "matched": 4}
+    for result in (crit, asked):
+        assert set(result) == {"model", "note", "dsp"} and {"bands_dbfs", "warnings"} <= set(result["dsp"]["spectral_mix"]), "measurements and warnings"
+        assert not set(GP.GeminiAudioCritique.model_fields) & set(json.dumps(result).replace('"', " ").split()), "and no advice"
     assert GP.no_model_note(False) == GP.NO_MODEL_REQUESTED_NOTE
+
+
+@pytest.fixture
+def google(monkeypatch, no_key):
+    """Stands in for Google's client: what it was made with (`keys`) and what it was sent (`sent`)."""
+    seen = SimpleNamespace(keys=[], sent=[])
+    answer = GP.GeminiAudioCritique(overall_score=70, timing_tightness_score=80, groove_assessment="steady", spectral_balance_assessment="dark",
+                                    swing_recommendation=0.54, snare_pocket_ticks=4, next_scene_variation_idea="drop the kick")
+
+    class Client:
+        def __init__(self, api_key=None, **_options):
+            seen.keys.append(api_key)
+            self.models = self
+
+        def generate_content(self, **request):
+            seen.sent.append(request)
+            return SimpleNamespace(text=answer.model_dump_json())
+    monkeypatch.setattr(genai, "Client", Client)
+    return seen
+
+
+@pytest.mark.parametrize("environment, used", [
+    ({"GEMINI_API_KEY": "the-gemini-key", "GOOGLE_API_KEY": "the-google-key"}, "the-gemini-key"),
+    ({"GEMINI_API_KEY": "the-gemini-key"}, "the-gemini-key"),
+    ({"GOOGLE_API_KEY": "the-google-key"}, "the-google-key"),
+])
+def test_the_key_named_for_the_bridge_comes_first(google, monkeypatch, environment, used):
+    """GEMINI_API_KEY is the one the guides name and the human puts in secrets.env; the other may belong to something else and pay for it."""
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    GP._get_client()
+    GP._get_client(api_version="v1beta", timeout_s=5)
+    GP._get_client("a-key-passed-in")
+    assert google.keys == [used, used, "a-key-passed-in"]
+
+
+def test_a_recording_leaves_the_computer_only_when_the_caller_lets_it(google, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "the-gemini-key")
+    wav, _sr = _wav_bytes()
+    path = C.file_path("takes", "take-1.wav")
+    with open(path, "wb") as f:
+        f.write(wav)
+    C.write_json(C.file_path("takes", "take-1.json"), {"take_id": "take-1", "wav": path})
+    kept_here = srv.critique_take("take-1", use_gemini=False)
+    assert google.sent == [] and google.keys == [], "nothing was sent and no connection was made, although there is a key"
+    assert kept_here["model"] == "dsp-spectral-critic" and "critique" not in kept_here and "as asked" in kept_here["note"]
+    heard = srv.critique_take("take-1", target_vibe="a slow, dusty beat")
+    assert len(google.sent) == 1 and heard["model"] == "gemini-3.1-pro-preview" and heard["critique"]["overall_score"] == 70
+    audio, question = google.sent[0]["contents"]
+    assert audio.inline_data.data == wav and "a slow, dusty beat" in question, "with leave, it is this recording that goes"
 
 
 def test_error_text_never_carries_the_key(monkeypatch):
@@ -94,39 +147,27 @@ def test_error_text_never_carries_the_key(monkeypatch):
     assert GP._scrub("explicit-key-value in a message", api_key="explicit-key-value") == "<GEMINI_API_KEY> in a message"
 
 
-def test_request_schemas_are_accepted_by_the_sdk():
+def test_the_critique_schema_is_accepted_by_the_sdk():
     """generate_content converts the Pydantic schema before any request; lt=64 (exclusiveMaximum) once failed here."""
     from google.genai import _transformers as T
     client = genai.Client(api_key="offline-schema-check")
-    for model in (GP.GeminiBeatPlan, GP.GeminiAudioCritique):
-        schema = T.t_schema(client._api_client, model)
-        assert schema.properties
-    assert "exclusiveMaximum" not in json.dumps(GP.GeminiBeatPlan.model_json_schema())
+    assert T.t_schema(client._api_client, GP.GeminiAudioCritique).properties
+    assert "exclusiveMaximum" not in json.dumps(GP.GeminiAudioCritique.model_json_schema())
 
 
-def test_lyria_tool_reports_the_missing_key_over_mcp(no_key):
+def test_generate_sounds_reports_the_missing_key_over_mcp(no_key):
     async def go():
         async with Client(srv._server) as c:
-            tools = {t.name: t for t in (await c.list_tools()).tools}
-            assert tools["generate_lyria_chop_group"].annotations.read_only_hint is False
-            assert "use_gemini" in tools["compile_beat_with_gemini"].input_schema["properties"]
-            assert "use_gemini" in tools["critique_take"].input_schema["properties"]
-            r = await c.call_tool("generate_lyria_chop_group", {"prompt": "soul loop", "bpm": 90, "bars": 2, "upload": False})
+            r = await c.call_tool("generate_sounds", {"brief": "a soul loop", "kind": "loop", "bpm": 90, "bars": 2, "wait": True})
             assert r.is_error and "GEMINI_API_KEY" in r.content[0].text and "synth" not in r.content[0].text.lower()
-            r = await c.call_tool("compile_beat_with_gemini", {"prompt": "Houston screw", "bpm": 68, "bars": 2})
-            data = r.structured_content if r.structured_content is not None else json.loads(r.content[0].text)
-            assert data["model"] == GP.HEURISTIC_COMPILER and data["note"] == GP.NO_KEY_NOTE
     anyio.run(go)
 
 
 def test_pad_trim_default_is_the_rest_of_the_sample():
-    tars = sorted(glob.glob(os.path.join(C.HOME, "backups", "*", "projects", "P02.tar")))
-    if not tars:
-        pytest.skip("no backup archive to compile over")
-    base = open(tars[-1], "rb").read()
+    base = make_project(scenes=1)
 
     def pad(**kw):
-        tar, _doc = PJ.compile_spec(PJ.ProjectSpec(pads=[PJ.PadSpec(group="C", pad=".", slot=600, **kw)]), base, {600: 93750})
+        tar, _doc, _changes = PJ.compile_spec(PJ.ProjectSpec(pads=[PJ.PadSpec(group="C", pad=".", slot=600, **kw)]), base, {600: 93750})
         return PJ.describe(tar)["pads"]["C:."]
 
     assert pad(trim_start=1000)["trim_end"] == 92750, "trim_end is a length: the rest of the sample, not the whole sample"

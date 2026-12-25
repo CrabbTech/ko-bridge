@@ -1,8 +1,9 @@
 """Where ko-bridge keeps its files, and the few facts about the device the protocol cannot read (set by the human).
 
-KO_BRIDGE_HOME (default ~/Music/ko-bridge) holds backups/, backups/checkpoints/, takes/, library.json and config.json.
+KO_BRIDGE_HOME (default ~/Music/ko-bridge) holds backups/, backups/checkpoints/, takes/, library.json, config.json and
+spend.jsonl, the ledger of paid music-generation requests that daily_spend_limit_usd is checked against.
 Secrets live in secrets.env there (KEY=VALUE lines) and never in the repo: load_secrets reads them into the environment
-at server start, falling back to op-bridge's ~/Music/op-bridge/secrets.env, and never logs a value.
+at server start and never logs a value. ko-bridge reads nothing from any other project's folder.
 """
 from __future__ import annotations
 
@@ -45,9 +46,8 @@ def read_json(path: str, default=None):
         return default
 
 
-SECRETS_FILES = (os.path.join(HOME, "secrets.env"), os.path.expanduser("~/Music/op-bridge/secrets.env"))
-# A variable name: an identifier of at most 64 characters. Tyler's op-bridge file carries one malformed line whose "name" is
-# a 106-character key blob, which this skips.
+SECRETS_FILES = (os.path.join(HOME, "secrets.env"),)
+# A variable name: an identifier of at most 64 characters; a malformed line whose "name" is a long key blob is skipped.
 _SECRET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SECRETS_REPORT: dict | None = None
 
@@ -102,6 +102,7 @@ class Config:
     midi_hint: str = "EP-133"
     audio_hint: str = "EP-133"
     latency_ms: float = 3.5              # note-on to USB audio onset, measured 2026-10-16
+    daily_spend_limit_usd: float = 2.0   # paid music generation per day; the human edits config.json to change it, no tool does
     notes: dict = field(default_factory=dict)
 
     @classmethod
@@ -115,3 +116,51 @@ class Config:
 
     def save(self) -> None:
         write_json(file_path("config.json"), asdict(self))
+
+
+# --------------------------------------------------------------------------- what paid requests cost
+
+class SpendLimitReached(RuntimeError):
+    """A paid request was not sent: it would pass the human's daily limit."""
+
+
+def record_spend(kind: str, model: str, usd: float, detail=None) -> dict:
+    """Append one line to spend.jsonl: local time, kind, model, usd and detail (a refused request has usd 0 and its refusal code in detail)."""
+    row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, "model": model, "usd": round(float(usd), 6), "detail": detail}
+    with open(file_path("spend.jsonl"), "a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+    return row
+
+
+def _spend(day: str = "") -> float:
+    total = 0.0
+    try:
+        with open(os.path.join(HOME, "spend.jsonl")) as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    if str(row["time"]).startswith(day):
+                        total += float(row["usd"])
+                except (ValueError, KeyError, TypeError):
+                    continue             # a line cut short by a crash; the others still count
+    except FileNotFoundError:
+        pass
+    return round(total, 6)
+
+
+def spend_today() -> float:
+    """US dollars recorded in spend.jsonl since local midnight."""
+    return _spend(time.strftime("%Y-%m-%d"))
+
+
+def spend_total() -> float:
+    """US dollars recorded in spend.jsonl since it was started."""
+    return _spend()
+
+
+def check_spend_limit(usd: float) -> None:
+    """Raise SpendLimitReached when today's recorded spend plus a request of `usd` would pass daily_spend_limit_usd; call it before sending."""
+    limit, today = float(Config.load().daily_spend_limit_usd), spend_today()
+    if not today + usd <= limit + 1e-9:
+        raise SpendLimitReached(f"not sent: this request costs ${usd:.2f} and ${today:.2f} was already spent today, which would pass the daily limit of "
+                                f"${limit:.2f}. Only the human can raise it, by editing daily_spend_limit_usd in {os.path.join(HOME, 'config.json')}")

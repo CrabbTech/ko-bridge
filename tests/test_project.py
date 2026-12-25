@@ -3,19 +3,23 @@ import pytest
 
 from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133
+from ko_bridge.project import describe
 
-from .conftest import needs_device
-
-pytestmark = needs_device
+pytestmark = pytest.mark.device
 
 
 @pytest.fixture(scope="module")
 def before(scratch):
-    """The scratch slot's archive before the module, restored afterwards."""
+    """The scratch slot's archive once it is the active project, with a file for every pad, so that a restore can be compared byte for
+    byte. Afterwards the project that was active is active again and the slot is exactly what it was before the module."""
     ep = EP133(lock_owner="ko-bridge tests")
-    path, data, _s = ep.checkpoint(scratch, "before-tests")
-    yield data
-    ep.write_project(scratch, data, "after-tests", reload=True)
+    active_before = ep.active_project()["project"]
+    _path, original, _s = ep.checkpoint(scratch, "before-tests")
+    ep.select_project(scratch)
+    yield ep.read_project(scratch)[0]
+    if active_before and active_before != scratch:
+        ep.select_project(active_before)
+    ep.write_project(scratch, original, "after-tests", exact=True)
 
 
 def test_describe_scratch(scratch, before):
@@ -29,19 +33,27 @@ def test_write_pattern_and_restore(scratch, before):
                "events": [{"pad": ".", "step": 0, "velocity": 120}, {"pad": "0", "step": 4}, {"pad": ".", "step": 8}, {"pad": "0", "step": 12, "velocity": 80},
                           {"pad": ".", "step": 16}, {"pad": "0", "step": 20}, {"pad": ".", "step": 24}, {"pad": "0", "step": 28}],
                "lanes": [{"parameter": "highpass", "points": [{"step": 0, "value": 0.0}, {"step": 16, "value": 0.6}]}]}
-    r = srv.write_pattern(scratch, pattern, bpm=110, wait=True)
-    assert r["identical"] is True and r["project"] == scratch
-    after = r["project_after"]
-    assert after["bpm"] == 110.0 and after["scenes"][0]["patterns"]["C"] == 2 and after["scene_cursor"] == 1
-    c02 = after["patterns"]["C02"]
-    assert len(c02["events"]) == 8 and c02["lanes"]["highpass"][1]["value"] == pytest.approx(0.6, abs=1e-3)
-    desc = srv.describe_project(scratch)
-    assert desc["patterns"]["C02"]["events"][0]["pad"] == "." and desc["bpm"] == 110.0
-    cps = srv.list_checkpoints(scratch)
-    assert cps and cps[-1]["label"].startswith("before-C02")
-    restored = srv.restore_checkpoint(scratch)
-    assert restored["identical"] is True
-    assert EP133().read_project(scratch)[0] == before or srv.describe_project(scratch)["bpm"] != 110.0
+    try:
+        r = srv.write_pattern(scratch, pattern, bpm=110, wait=True)
+        assert r["identical"] is True and r["project"] == scratch
+        old, after = describe(before), srv.describe_project(scratch, patterns=["C02"])
+        assert after["bpm"] == 110.0 and after["scenes"][0]["patterns"]["C"] == 2 and "C02" in [p["pattern"] for p in r["changes"].get("patterns", [])]
+        if old.get("scenes"):
+            assert after["scenes"][1:] == old["scenes"][1:] and (after["song"], after["scene_cursor"]) == (old["song"], old["scene_cursor"])
+        c02 = after["patterns"]["C02"]
+        assert len(c02["events"]) == 8 and c02["lanes"]["highpass"][1]["value"] == pytest.approx(0.6, abs=1e-3)
+        assert c02["events"][0]["pad"] == "."
+        cps = srv.list_checkpoints(scratch)
+        assert cps and cps[-1]["label"].startswith("before-C02")
+        restored = srv.restore_checkpoint(scratch)
+        assert restored["changed"] is True and restored["restored"]["label"].startswith("before-C02")
+        assert restored["identical"] is True and restored["active_project"] == scratch == EP133().active_project()["project"]
+        assert EP133().read_project(scratch)[0] == before, "byte for byte the saved archive, also after the switch back"
+        assert srv.restore_checkpoint(scratch)["changed"] is False, "asking again stays there"
+    finally:
+        ep = EP133(lock_owner="ko-bridge tests")
+        if ep.read_project(scratch)[0] != before:
+            ep.write_project(scratch, before, "after-failed-test", exact=True)
 
 
 def test_write_refuses_empty_sound_slot(scratch, before):

@@ -290,3 +290,46 @@ Human steps added: one power cycle (hold the power switch off, wait, power on) a
   metadata write with status 1 "invalid length" after the PCM had already landed, leaving a nameless slot ("644.pcm");
   16-character names had all succeeded. The epsysex docs give 20; ko-bridge now clamps names to 16. The nine synthesized
   riddim slots (636-644) were deleted at Tyler's request after confirming each one's name.
+
+## Addendum 2026-12-24: what a project write leaves in the slot, and START plays the cursor's scene
+
+Measurements on the same instrument. The firmware version of the unit on that day was not read, so whether the differences
+from October come from an update is not known.
+
+- **A project write replaces the slot's files with the archive's. The active project, in addition, always has a file for each
+  of its 48 pads, also for those the archive lacks.** Eight writes to project 8, with project 9 or 8 active, each read back:
+
+  | Slot | Archive written | Slot before | Slot after | Identical to what was sent |
+  |---|---|---|---|---|
+  | not active | a device-written full archive, 57,856 B, 52 files | 62,976 B, 57 files | 57,856 B, 52 files | yes |
+  | not active | a sparse archive, 10,752 B, 6 files | 57,856 B, 52 files | 10,752 B, 6 files | yes |
+  | not active | the empty archive, 4,096 B, 0 files | 10,752 B, 6 files | 4,096 B, 0 files | yes |
+  | not active | the sparse archive again | 4,096 B, 0 files | 10,752 B, 6 files | yes |
+  | active | the empty archive | 58,880 B, 53 files | 53,248 B, 48 files (the 48 pads; no pattern) | no |
+  | active | the full archive, 52 files | 53,248 B, 48 files | 57,856 B, 52 files | yes |
+  | active | the sparse archive, 6 files | 57,856 B, 52 files | 58,880 B, 53 files | no |
+  | not active | the empty archive | 58,880 B, 53 files | 4,096 B, 0 files | yes |
+
+  A second trial on project 8, with the names of the files read back each time. The archives hold one pad file, the patterns
+  named and, going by their size, the scenes:
+
+  | | Slot | Archive written | Read back | Identical to what was sent |
+  |---|---|---|---|---|
+  | A | not active | A01, A02, A03, B01, C01, D01 (12,800 B) | 12,800 B; after the project was selected 60,928 B, with 48 pad files and the same six patterns | yes |
+  | B | active | A01, B01, C01, D01 (10,752 B) | 58,880 B: 48 pad files and those four patterns; A02 and A03 were gone | no |
+  | C | active | the archive of A again | 60,928 B: 48 pad files, six patterns | no |
+  | D | active | the 58,880 B read back in B | 58,880 B | yes |
+  | E | not active | the empty archive (4,096 B) | 4,096 B, no file | yes |
+
+  So pattern, scene, settings and effect files are replaced exactly, active or not, and an archive with all 48 pad files reads
+  back identical either way. Selecting a project has the device write out a file for every pad. Whether a pad file that an
+  archive lacks is kept or written out anew, and with what bytes, is not known. `restore_checkpoint` therefore writes with the
+  slot not active, requires the read-back to be identical, and then makes the project active again if it was. October's
+  "Writes", row 5, agrees: a 57,856-byte archive over the 81,920-byte copy from row 2, on what was then the active project, read
+  back identical, since it held all 48 pad files.
+- **An external MIDI START plays the scene under the scene cursor**, four trials out of four: with the cursor on scenes 2,
+  3, 1 and 2 the device played scenes 2, 3, 1 and 2. This corrects "Which scene the Mac's START plays is device-state
+  dependent" in "Addendum: synthesized sound set, drum and bass render, and three more device facts", where cursor 2 and
+  cursor 3 still played scene 1. The copy of the wanted scene into slot 1 described there is gone: `render_song` and
+  `play_pattern(scene=n)` move the cursor for the play and move it back. "Protocol facts" and "Addendum: first songs, the
+  sample library, song mode", which say that START plays the cursor scene, stand.

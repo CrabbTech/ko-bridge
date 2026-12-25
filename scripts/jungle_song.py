@@ -134,7 +134,7 @@ def main() -> int:
     print("records per pattern:", {p.id: len(p.events) + sum(len(l.points) for l in p.lanes) for p in s.patterns})
     w = srv.write_project(args.project, s, wait=True)
     print(json.dumps({k: w[k] for k in ("project", "bytes", "write_seconds", "identical", "reload_seconds")}, indent=1))
-    after = w["project_after"]
+    after = srv.describe_project(args.project, patterns=["C03"])
     print("scenes:", after["scenes"], "| song", after["song"], "| cursor", after["scene_cursor"], "| bpm", after["bpm"])
     c3 = after["patterns"]["C03"]
     print("C03 melody notes (pad 4):", [(e["step"], e["note"]) for e in c3["events"] if e["pad"] == "4"][:8])
