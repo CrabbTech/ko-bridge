@@ -2,7 +2,7 @@
 
 `generate_sounds` sends one paid request (gemini_producer.request_lyria: the daily limit is checked before it, the spend
 recorded after it), keeps the whole piece as a WAV under library/wav, measures it, cuts it by `kind` and indexes every cut
-as a library record. The request can also edit an earlier piece (isolate, remove or add one part) or follow a clip. Nothing
+as a library record. The request can also edit an earlier piece (isolate, remove, add or swap one part) or follow a clip. Nothing
 here reaches the device: load_sound, assign_pads and chop_sample take it from the library.
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ from . import library as L
 from . import loops
 
 SoundKind = Literal["notes", "phrases", "hits", "loop", "texture"]
-Edit = Literal["isolate", "remove", "add"]
+Edit = Literal["isolate", "remove", "add", "swap"]
 OPENING = "Not a song: "
 # What the prompt asks for, by kind. {bars} and {bpm} are filled in for "loop". "hits" asks for a performance on purpose:
 # requests for isolated single strokes, one after another, were refused as recitation (2026-12-24).
@@ -42,13 +42,16 @@ INSTRUMENTAL_SENTENCE = "Instrumental only, no vocals."
 LENGTH_SENTENCE = "About {seconds} seconds."
 LOOP_TEMPO = " at {bpm} BPM"     # left out of the loop's sentence when a reference clip sets the tempo
 LIKE_OPENING = "Using the tempo, the feel and the sound of this reference, "
-# Close to the wording that was accepted on 2026-12-24, which named the other instruments of the piece: they are not known here, so
-# they are "everything else".
+# The short patterns of Google's prompt guide (ai.google.dev/gemini-api/docs/lyria-prompt-guide, read 2026-12-25). Lyria restates every
+# edit in its own words before it renders, so longer sentences add nothing.
 EDIT_PROMPTS = {
-    "isolate": "Isolate the {part} stem: return only the {part} of this track, exactly as it is played, on the same timeline, with everything else removed.",
-    "remove": "Remove the {part} stem: take the {part} out of this track for its whole length and keep everything else exactly as it is, on the same timeline.",
-    "add": "Add one stem: {part}. Keep everything else exactly as it is, on the same timeline, and add nothing else.",
+    "isolate": "Isolate only the {part}.",
+    "remove": "Remove the {part} across the entire song while keeping everything else unchanged.",
+    "add": "Add {part}.",
+    "swap": "Swap the {part}.",
 }
+ARTICLE = re.compile(r"^(the|an?)\s+", re.I)
+SWAP_FOR = re.compile(r"\s+for\s+", re.I)      # between what goes and what comes in the brief of a swap
 DRUMS = re.compile(r"\b(drums?|kit|percussion|hi-?hats?|hats?|snares?|kicks?|cymbals?|toms?)\b", re.I)
 CLIP_SECONDS = (3.0, 307.0)      # what Google's guide allows for a reference
 WIDE_DB = -1.5                   # a piece that loses more than this in mono gets a note
@@ -95,42 +98,48 @@ From an idea to a pad:
 7. play_notes to hear it on the instrument; write_pattern to use it. For a loop: chop_sample(wav_path=<a path in loops>).
 
 Stems: one part of a piece that was already made. Every result carries an `interaction_id`: give it as from_piece, with edit
-and any kind, to work on that piece again. Documented: one stem for each request, and pieces stay editable for 55 days. What was
-measured below was not judged by ear, and all of it is from one 45 s groove of drums, bass guitar and electric piano on 2026-12-24.
-- Google refuses most stem requests, as "recitation": of 20 edits of a piece 15 were refused and 5 accepted. No rule was found. Of four wordings that asked
-  for the bass alone one was accepted, twice, and the same words were refused on a third try. So expect a refusal, try other
-  words (verbatim=True sends yours), and do not build a plan on a stem. A refused request costs nothing, according to Google.
-- edit="isolate", brief="bass guitar": that instrument alone. The accepted bass and the electric piano came back alone, in time
-  with the piece, the bass about as loud as the whole piece. The accepted wording named what to take away: "Isolate the bass stem:
-  return only the bass guitar of this track, exactly as it is played, on the same timeline, with the drums, the electric piano and
-  everything else removed."
-- edit="remove", brief="bass guitar": the piece without it. Accepted the one time it was asked: the rest stayed in place but was
-  rendered anew, so the piece minus a stem is not the same audio as the rest.
-- edit="add", brief="a warm electric bass guitar line that locks to the kick drum": the piece with one more part. Accepted
-  once: the drums were kept, but little was added in the low end, so check that the new part can be heard.
-Drums alone do not work so far: seven wordings that would have left only the drums of a piece were refused, one of them the
-removal of the last other instrument. Generate drums on their own, as a new piece with kind="hits" or "loop", and check what
-came back: a piece asked for as a solo drum break on 2026-12-24 turned out to have a bass and more in it. bpm, bars, key, seconds and vocals belong to new pieces and are errors with edit.
+and any kind, to work on that piece again. Documented by Google: one stem for each request (isolate, remove, add or swap), pieces stay
+editable for 55 days, and its filters check the finished audio as well as the prompt. The wordings sent are the short ones of Google's
+prompt guide. Measured by 2026-12-25 on two pieces, a 45 s groove of drums, bass guitar and electric piano and a 90 s synthwave song
+with a singer, and not judged by ear: what decides a request is what the result would contain.
+- A result with chords, a melody or a voice in it was accepted every time, 8 of 8: an electric piano, a lead vocal and an arpeggio
+  alone, a piece without its bass, without its vocal and without its drums, a bass added, an electric piano swapped for a vibraphone.
+- Drums alone were refused every time: 13 edits in eight wordings, the example of Google's own prompt guide among them. Bass alone was
+  accepted 2 times in 9, drums with bass 0 times in 1. The same words were accepted and refused. A refusal has the code "recitation",
+  takes as long as a piece and costs nothing, according to Google.
+- edit="isolate", brief="electric piano": that part alone, in time with the piece.
+- edit="remove", brief="drums": the piece without it. This is the way to a drumless version for chopping.
+- edit="add", brief="a warm cello counter-melody": the piece with one more part. When a bass was added, little arrived in the low end:
+  check that the new part can be heard.
+- edit="swap", brief="electric piano for a warm vibraphone": one part played by another instrument, the rest kept.
+So plan on melodic stems and drumless versions, not on drum stems. Make drums as a piece of their own, with kind="hits" or "loop", and
+check what came back: a piece asked for as a solo drum break on 2026-12-24 turned out to have a bass and more in it.
+A stem is rendered anew, so the piece minus a stem is not the same audio as the rest. The model restates each edit in its own words
+(`model_description_claim`) and has called an electric piano "clean electric guitars": read it to see what it took the part to be.
+bpm, bars, key, seconds and vocals belong to new pieces and are errors with edit.
 Stems can be wide: the electric piano lost 3.7 dB when summed to mono. `mono_loss_db` says it for every piece, and load_sound
 with mono=False keeps the width.
 
 References: like=<the id of a library sound that is not a device slot, a take id, or the path of a WAV or MP3> makes a new
 piece that follows a clip: its tempo, feel and sound. The clip is uploaded to Google. Documented: 3 to 307 seconds, purely instrumental (a detected voice is refused), about 30 seconds of
 it are listened to for style, and a piece made this way can be edited only until the clip expires at Google, after 48 hours.
-Measured once, on 2026-12-24: a new piece came back at about 89 BPM for a clip at 90. Refused, each tried once: a solo drum break in
-the style of a groove, and isolating a stem of an uploaded clip. like and from_piece do not go together.
+Measured once, on 2026-12-24: a new piece came back at about 89 BPM for a clip at 90. Refused: a solo drum break in the
+style of a groove, and the bass of an uploaded clip alone. Google documents a second way to use a clip, keeping it on its own
+timeline and building around it; that is not built here. like and from_piece do not go together.
 
 What it costs. About ${GP.LYRIA_PRICE_USD:.2f} for each request, whatever comes back. Every result says cost_usd and spend_today_usd. A daily limit
 stops the next request before it is sent; only the human can raise it, in config.json. An edit is one more request at the same price.
 One good brief beats five vague ones.
 
-What gets refused. Google refuses prompts that come too close to existing recordings (code "recitation"), and has refused
-requests for isolated single drum strokes one by one. Ask for a sparse solo performance instead and let kind="hits" cut
-it. Leave out names of artists, songs and well-known breaks. According to Google a refusal is not billed.
+What gets refused. Google's filters check the prompt, an uploaded clip and the finished audio, and refuse what comes too close to
+existing recordings (code "recitation"). Requests for isolated single drum strokes one by one were refused, and so was every stem of
+drums alone. Ask for a sparse solo performance instead and let kind="hits" cut it. Leave out names of artists, songs and
+well-known breaks. According to Google a refusal is not billed.
 
 What to believe. The model's description of its piece (`model_description_claim`) is a claim: it has said "a second of
 silence after each chord" about chords that ran into each other. The measurements are the evidence, and
-asked_vs_measured says where they contradict the request. Length is the model's choice: 38 to 89 s came back.
+asked_vs_measured says where they contradict the request. Length is the model's choice: Google documents about 45 seconds
+to 5 minutes, and 38 to 90 s came back.
 The key is not judged there, because `key_estimate_rough` has been wrong on pieces with a clear key: `pitches_of_cuts`, which
 counts the pitch classes of the confidently pitched cuts of notes and phrases, is better evidence.
 Neither knows whether a sound is good. The human's ears outrank both: play it to them and ask."""
@@ -139,7 +148,7 @@ Neither knows whether a sound is good. The human's ears outrank both: play it to
 def build_prompt(brief: str, kind: SoundKind, bpm: float | None = None, bars: int | None = None, key: str | None = None,
                  seconds: float | None = None, vocals: bool = False, verbatim: bool = False, edit: Edit | None = None, like: bool = False) -> str:
     """The text sent to the model: the brief framed by the sentences above, or the brief alone when verbatim. With `edit` the brief names or
-    describes the part and nothing else enters; with `like` the prompt speaks of the reference clip sent beside it."""
+    describes the part (for a swap, what goes and what comes) and nothing else enters; with `like` the prompt speaks of the reference clip sent beside it."""
     if verbatim:
         return brief
     brief = brief.strip()
@@ -162,15 +171,17 @@ def build_prompt(brief: str, kind: SoundKind, bpm: float | None = None, bars: in
 def _part(brief: str, edit: Edit) -> str:
     """The brief as it stands inside an edit's sentence: no full stop, and no article before the name of an instrument."""
     part = brief.strip().rstrip(".!? ")
-    return part if edit == "add" else re.sub(r"^(the|an?)\s+", "", part, flags=re.I)
+    return part if edit == "add" else ARTICLE.sub("", part)
 
 
 def _described(brief: str, edit: Edit | None, verbatim: bool) -> tuple[str, str]:
     """The description of the cuts in the library, and what they are named after when no name is given. What is left when an
-    instrument is removed is not that instrument, and a piece with a part added is more than the part."""
-    if verbatim or edit not in ("remove", "add"):
+    instrument is removed is not that instrument, and a piece with a part added or swapped is more than the part."""
+    if verbatim or edit not in ("remove", "add", "swap"):
         return brief.strip(), brief
     part = _part(brief, edit)
+    if edit == "swap":
+        return f"a piece with one part swapped: {part}", ARTICLE.sub("", SWAP_FOR.split(part, maxsplit=1)[1])
     return (f"what is left of a piece without its {part}", f"no {part}") if edit == "remove" else (f"a piece with a part added: {part}", part)
 
 
@@ -287,9 +298,9 @@ def generate_sounds(brief: str, kind: SoundKind, max_sounds: int = 12, name: str
     is not a record. The result says what was measured and where that contradicts the request.
 
     `from_piece` (the interaction_id of an earlier result) with `edit` works on that piece: `brief` names the instrument to isolate or
-    remove, or describes the part to add, and `kind` only chooses the cutter. `like`, the path of a WAV or MP3, is uploaded as a
-    reference for a new piece; for kind "loop" the clip then sets the tempo unless `bpm` does. Raises what
-    gemini_producer.request_lyria raises; after a refusal nothing is saved or indexed."""
+    remove, describes the part to add, or for a swap names what goes and what comes, joined by "for"; `kind` only
+    chooses the cutter. `like`, the path of a WAV or MP3, is uploaded as a reference for a new piece; for kind "loop" the clip then sets
+    the tempo unless `bpm` does. Raises what gemini_producer.request_lyria raises; after a refusal nothing is saved or indexed."""
     if kind not in get_args(SoundKind):
         raise ValueError(f"kind must be one of {', '.join(get_args(SoundKind))}, not {kind!r}")
     if not brief.strip():
@@ -304,14 +315,17 @@ def generate_sounds(brief: str, kind: SoundKind, max_sounds: int = 12, name: str
     if from_piece and like:
         raise ValueError("like and from_piece cannot be combined: a request either edits an earlier piece or follows a reference clip")
     if bool(from_piece) != bool(edit):
-        raise ValueError("from_piece (the interaction_id of an earlier result) and edit (isolate, remove or add) go together: give both or neither")
+        raise ValueError("from_piece (the interaction_id of an earlier result) and edit (isolate, remove, add or swap) go together: give both or neither")
     if edit:
         given = [label for label, value in (("bpm", bpm), ("bars", bars), ("key", key), ("seconds", seconds), ("vocals", vocals)) if value]
         if given:
             raise ValueError(f"{', '.join(given)} cannot be given with edit: an edit keeps the timeline of the piece, and only brief says what changes")
         if edit == "isolate" and not verbatim and DRUMS.search(brief):
-            raise ValueError("not sent: Google refused every request for the drums of a piece alone (seven wordings were tried on 2026-12-24). "
-                             "Generate a solo drum break as a new piece instead, with kind=\"hits\" or kind=\"loop\" and without from_piece; verbatim=True sends your own wording anyway.")
+            raise ValueError("not sent: Google has refused every request that would leave only the drums of a piece: 13 edits in eight wordings by 2026-12-25, "
+                             "the example of its own prompt guide among them. Generate drums as a new piece instead, with kind=\"hits\" or kind=\"loop\" and without "
+                             "from_piece, or take the drums out with edit=\"remove\" to get the piece without them; verbatim=True sends your own wording anyway.")
+        if edit == "swap" and not verbatim and not SWAP_FOR.search(_part(brief, edit)):
+            raise ValueError('with edit="swap" the brief says what goes and what comes, joined by "for": "electric piano for a warm vibraphone"')
     if like:
         like = _check_clip(like)
     if kind == "loop":
