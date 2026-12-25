@@ -10,13 +10,13 @@ import pytest
 from epsysex.devicelock import DeviceLockError
 from epsysex.fileclient import FileClient
 from epsysex.sysex import DebugFrameError, EPSysExError, StatusRejectionError
-from epsysex.tar import member_payloads, patch_member_in_place
+from epsysex.tar import iter_members, member_payloads, patch_member_in_place
 
 import ko_bridge
 from ko_bridge.project import describe
 
-from .virtual_ep133 import (ALL_PADS, EMPTY_PROJECT, VirtualEP133, VirtualFileClient, base_pad_payload, build_archive, make_project, noise, over_active, pcm16,
-                            sparse, tone)
+from .virtual_ep133 import (ALL_PADS, EMPTY_PROJECT, VirtualEP133, VirtualFileClient, base_pad_payload, build_archive, in_device_order, make_project, noise,
+                            over_active, pcm16, sparse, tone)
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def test_the_eight_writes_that_were_measured(client, device):
     full = sparse(full, *(ALL_PADS | {"patterns/a01", "scenes", "settings", "fx_settings"}))
     full = patch_member_in_place(full, "scenes", bytes(712))                      # no scene, so none names a pattern it lacks
     few = sparse(make_project(scenes=[[1, 1, 1, 1]], bpm=120.0), "pads/a/p01", "patterns/a01", "patterns/b01", "settings", "fx_settings")
-    few = build_archive([{"name": n, "payload": p} for n, p in {**member_payloads(few), "scenes": bytes(712)}.items()])
+    few = in_device_order(build_archive([{"name": n, "payload": p} for n, p in {**member_payloads(few), "scenes": bytes(712)}.items()]))
     more = make_project(scenes=[[1, 1, 1, 1], [2, 2, 1, 1]])
     sizes = [len(member_payloads(tar)) for tar in (full, few, more)]
     assert sizes == [52, 6, 57]
@@ -79,6 +79,21 @@ def test_the_eight_writes_that_were_measured(client, device):
         client.write_project_archive(8, archive)
         back = client.read_project_archive(8)[0]
         assert (len(member_payloads(back)), back == archive) == (files, identical)
+
+
+def test_an_archive_reads_back_in_the_order_of_its_names(client, device):
+    """The order seen on 2026-12-24, with the members that were sent then."""
+    directories = [{"name": n, "type": "5"} for n in ("pads", "pads/a", "pads/b", "pads/c", "pads/d", "patterns")]
+    files = [{"name": "pads/a/p10", "payload": bytes(base_pad_payload())}, {"name": "settings", "payload": bytes(224)}, {"name": "fx_settings", "payload": bytes(160)}]
+    sent = build_archive(directories[:2] + files[:1] + directories[2:] + files[1:])
+    client.write_project_archive(8, sent)
+    back = client.read_project_archive(8)[0]
+    assert [m[0] for m in iter_members(back)] == ["fx_settings", "pads", "pads/a", "pads/a/p10", "pads/b", "pads/c", "pads/d", "patterns", "settings"]
+    assert back != sent and len(back) == len(sent) == 7168 and member_payloads(back) == member_payloads(sent)
+    device.active = 8
+    client.write_project_archive(8, sent)
+    names = [m[0] for m in iter_members(client.read_project_archive(8)[0])]
+    assert names == sorted(names) and ALL_PADS < set(names), "the active project too"
 
 
 def test_the_trial_with_the_names_read_back(client, device):

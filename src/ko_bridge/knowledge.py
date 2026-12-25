@@ -29,9 +29,10 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    from 600 up. Do not assume that a slot from 600 up is free: the result lists the first free ones.
 3. Nothing fits? generate_sounds(brief="...", kind="notes") makes any sound you can describe, about $0.10 a request, and
    files the cuts in the library: get_guide("sampling"). extract_sounds cuts a recording the human has into single sounds.
-4. load_sound(id) puts a library sound into a free slot of the device and reads it back; upload_sound does it for any WAV.
+4. load_sound(id) puts a library sound into a free slot of the device and reads it back, and with assign= onto a pad as well.
+   It also takes a take or a WAV, whole or a stretch of it (start_s, seconds). upload_sound takes any WAV.
 5. describe_project(n): what project n holds. Use one the human calls expendable (get_status: scratch_project); else ask.
-6. assign_pads(n, pads) puts slots on pads, write_pattern(n, pattern) writes one group's pattern, and write_project(n, spec)
+6. assign_pads(n, pads) puts slots on pads (with keep_unset=True it changes single fields), write_pattern(n, pattern) writes one group's pattern, and write_project(n, spec)
    writes everything in one go: pads, patterns, fader lanes, scenes, song, BPM, effects. get_guide("project") has the format.
    Each is a write of about 13 s, so for more than one change use write_project.
 7. Play it. play_notes plays pads live and records them (3.5 ms from note to sound). play_pattern(bpm=..., bars=4, scene=1)
@@ -82,10 +83,28 @@ Transport: USB MIDI (ports "EP-133") carries notes, clock and the SysEx file pro
 stereo main mix, 48 kHz on the Mac's side and 46,875 Hz inside the device. It does not appear as a disk.
 Pads: notes 36-83 play the 48 pads of the ACTIVE project: group A 36-47, B 48-59, C 60-71, D 72-83; inside a group the
 keypad order is . 0 enter 1 2 3 4 5 6 7 8 9. By default the device receives on all channels and sends on channel 1.
+Velocity 127 against 40 was 9.4 dB louder (2026-12-24).
+A pad with a MIDI channel of its own (midi_channel in assign_pads) plays any note sent on that channel, chromatically from its
+root: with the root left at the pad's own note 36, notes 29 to 60 sounded -7 to +24 semitones, within 2 cents (channel 2, play mode key,
+2026-12-24). A note far above the root is shorter, because the sample plays faster. What happens when the pad's channel is also
+the device's own has not been tried.
+Live controls (`controls` in play_notes, by time_s, and play_pattern, by step; measured 2026-12-24):
+- bend, vibrato and sustain act only on a pad with a MIDI channel of its own, on that channel. On a pad's ordinary note they did
+  nothing. bend 1 is two semitones up, -1 two down; vibrato 1 swings 115 cents from peak to peak; sustain holds a note until it
+  is set to 0. Whether bend and sustain act in the device's own keys mode has not been tried.
+- fx_x and fx_y are the active effect's two knobs and move at once; a group hears them as far as its fx fader sends it into the
+  effect. The filter is open at X 0.5: below it is a low-pass, above it a high-pass; as a low-pass it was brighter with a higher Y.
+  With the other effects nothing was measured; write_project's fx has the names of their knobs. The knobs were tried on channel 1
+  only, which is where they go unless you say otherwise.
+- The device stores every knob move in the project, in steps of 1/127. So the tools save the project first, send both knobs back
+  afterwards (keep_effect=True leaves them), and the result's `effect` has the checkpoint that restores them exactly.
+- A control in play_pattern goes out right after the clock of its step (6 clocks a step): place it a little before the hit it
+  should shape. At the end bend, vibrato and sustain are back at rest. panic leaves the effect alone.
 Latency (2026-10-16): note to audio 3.5 ms, with 0.3 ms of jitter. Pattern hits under the Mac's clock: within about 4 ms of
 the grid, jitter 0.4 ms.
 Pitch: an event's note is relative to the pad's root note; note = root is the sample's own pitch. assign_pads and
 write_project set the root to the pad's own note unless told otherwise. A 26,250 Hz sample plays at the right pitch.
+Fine pitch: a pad's `cents` tunes it on top of `pitch` (50 gave +50.4 cents, 2026-12-24).
 Fader lanes: level pitch time lowpass highpass fx attack release pan tune velocity modulation. A value holds until the next
 one, and the change is a slide: not complete after 60 ms, complete after 200 (2026-10-16). The group's fx fader is its send
 into the one master effect: at 0 the group has none of it. The output compressor's drive adds level: 0.45 clipped, 0.22 did
@@ -94,7 +113,8 @@ Time: 96 ticks a beat. The device sets a time signature per scene, but the bridg
 (384 ticks), the grading and the number of clocks sent. Results point out a scene that is not in 4/4.
 A project archive holds 48 pad records, up to 99 patterns a group (at most 255 events and lane points each), up to 99 scenes,
 the song, and settings (BPM, faders, effect, compressor, sidechain). A written archive replaces the slot's files; only the
-active project always has a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24). The bridge
+active project always has a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24). The device may
+list the files in another order than they were sent (`same_files` in a result), which is no difference. The bridge
 compiles your spec over the current archive, so what you do not name stays as it is. restore_checkpoint puts a slot back exactly:
 if it is the active project, the device is switched to another one for the write and back.
 Speed: sound upload about 24 KB/s (a 2 s mono sound 8 s, twelve of them 3 minutes with verification), project write about
@@ -113,7 +133,7 @@ PROJECT_FORMAT = """write_project spec (JSON; every part is optional, and what i
 {
  "bpm": 120,
  "pads": [ {"group": "C", "pad": ".", "slot": 600, "trim_start": 0, "trim_end": null, "release": 255, "play_mode": "oneshot",
-            "root_note": null, "amplitude": 100, "pitch": 0, "pan": 0, "attack": 0, "time_mode": "off", "choke": true} ],
+            "root_note": null, "amplitude": 100, "pitch": 0, "cents": 0, "pan": 0, "attack": 0, "time_mode": "off", "choke": true} ],
  "patterns": [ {"group": "C", "number": 1, "bars": 4,
                 "events": [ {"pad": ".", "step": 0, "velocity": 120}, {"pad": "0", "step": 8, "velocity": 100, "semitones": 3} ],
                 "lanes": [ {"parameter": "lowpass", "points": [ {"step": 0, "value": 1.0}, {"step": 15.5, "value": 0.4} ]} ]} ],
@@ -125,17 +145,21 @@ PROJECT_FORMAT = """write_project spec (JSON; every part is optional, and what i
 }
 Reading back: describe_project shows all of this, `patterns` and `pads` in its call give the full records.
 Position: step counts 16ths from the pattern's start (24 ticks each, fractions allowed); tick is the alternative (96 a beat, 384 a bar).
+Events and lane points lie before the pattern's end.
 A pattern holds at most 255 events and lane points together. An event's duration (ticks, at most 384) is heard only when the
 pad's play_mode is "key" or "legato"; give the pad a release below 255 then.
-Pads: the record is written whole, so a field you leave out gets its default, not the value the pad had. trim_start is the
+Pads: the record is written whole, so a field you leave out gets its default, not the value the pad had. To change single fields
+use assign_pads with keep_unset=True. pitch (-12 to 12 semitones) and cents (-99 to 99) add up; describe_project shows the nearest
+semitone and the cents from there. trim_start is the
 first frame and trim_end the LENGTH in frames, both at the sample's own rate; trim_end null means all that follows trim_start.
 "choke": true puts the pad in the one mute group, where each hit cuts off the last. chop_sample fills in 12 pads this way.
 Melody on any sound: give an event "semitones" (from the sample's own pitch), "concert" (the note it should sound at, such as
 "E3", worked out from the pitch the library measured; search_sounds shows each sound's pitch) or "note" (the raw byte; the
-pad's root is the sample's own pitch). The same works for a chord sample: an Em7 at semitones -5 is Bm7.
+pad's root is the sample's own pitch), one of them. For concert notes a pad in the same spec also gets the cents that bring its sample
+onto the nearest semitone, unless you give it cents; `changes.concert_tuning` says what was done. The same works for a chord sample: an Em7 at semitones -5 is Bm7.
 Effects: one master effect; x and y are its two knobs; how much of it a group gets is the group's "fx" fader. "type" left out
-means "off". The sidechain stays as it is in the slot unless you give sources or destinations, which replace it whole, or
-"clear_sidechain": true.
+keeps the effect the slot has, "off" switches it off. The sidechain's routing stays as it is in the slot unless you give sources or
+destinations, which replace it whole, or "clear_sidechain": true; its length and shape can be given alone.
 Arrangements: "scenes": [ {"patterns": {"A": 1, "B": 1}}, {"patterns": {"A": 2}} ] writes scenes 1..N and removes any beyond N
 (a group left out keeps its current pattern; a pattern that does not exist becomes an empty one). "song": [1, 2, 1] is the
 order the device's own song mode plays and render_song records. "current_scene" moves the scene cursor.

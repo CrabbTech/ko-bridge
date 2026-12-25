@@ -15,15 +15,16 @@ from __future__ import annotations
 
 import base64
 import glob
+import math
 import os
 import re
 import struct
 from typing import Any, Literal
 
 from epsysex.compile import (SCENE_CHUNK_SIZE, SCENE_CURSOR_OFFSET, SCENE_HEADER_SIZE, SCENES_SIZE, SONG_ENTRIES_OFFSET, SONG_LENGTH_OFFSET,
-                             compile_project)
+                             compile_project, encode_pad)
 from epsysex.tar import iter_members, member_payloads, patch_member_in_place, tar_padding
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 PPQN = 96
 STEP_TICKS = 24
@@ -84,6 +85,7 @@ class PadSpec(BaseModel):
     sample_bpm: float = Field(default=120.0, ge=1, le=399)
     amplitude: int = Field(default=100, ge=0, le=200, description="100 = unity, ~0.5 dB per unit below")
     pitch: int = Field(default=0, ge=-12, le=12, description="semitones")
+    cents: int = Field(default=0, ge=-99, le=99, description="fine tuning in cents on top of `pitch`. describe_project gives any tuning as the nearest semitone and the cents from there: pitch 0 with cents 75 reads back as pitch 1, cents -25")
     pan: int = Field(default=0, ge=-16, le=16)
     attack: int = Field(default=0, ge=0, le=255)
     release: int = Field(default=255, ge=0, le=255, description="255 = play through; lower = decay from note-on in oneshot")
@@ -93,6 +95,18 @@ class PadSpec(BaseModel):
     root_note: int | None = Field(default=None, ge=0, le=127, description="None = the pad's own MIDI note (native pitch when that note plays)")
     midi_channel: int = Field(default=0, ge=0, le=16, description="0 = the device's channel setting")
 
+    @model_validator(mode="after")
+    def _can_be_stored(self) -> "PadSpec":
+        if self.pitch == -12 and self.cents < 0:
+            raise ValueError(f"cents {self.cents} at pitch -12 cannot be stored: the device adds cents upwards only, so tuning down is one semitone lower with the cents up, and -12 is the lowest")
+        return self
+
+    @property
+    def stored_tuning(self) -> tuple[int, int]:
+        """Pitch and cents as the pad record holds them: byte 26 raises the pitch by its unsigned value in cents (measured 2026-12-24: 50 gave
+        +50.4 cents, and 206, which is -50 in two's complement, +205.6), so a negative number must never be sent."""
+        return (self.pitch, self.cents) if self.cents >= 0 else (self.pitch - 1, 100 + self.cents)
+
     @property
     def note(self) -> int:
         return pad_note(self.group, self.pad)
@@ -100,6 +114,11 @@ class PadSpec(BaseModel):
     @property
     def root(self) -> int:
         return self.note if self.root_note is None else self.root_note
+
+
+class PadChange(PadSpec):
+    """A pad as assign_pads takes it."""
+    slot: int | None = Field(default=None, ge=0, le=999, description="sample slot 1-999; 0 clears the pad. It may be left out only with keep_unset, for a pad that has a sound")
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -120,7 +139,7 @@ def note_number(name: str) -> int:
 class NoteEvent(BaseModel):
     """One hit. Pitch, three ways: `note` (the raw byte, relative to the pad's root), `semitones` (offset from the pad's
     native pitch), or `concert` (a note name the sound should actually sound at, resolved through the library's measured
-    pitch of the sample). Leaving all three out plays the sample at its native pitch."""
+    pitch of the sample). Leaving all three out plays the sample at its native pitch; giving two of them is an error."""
     pad: PadLabel
     step: float | None = Field(default=None, ge=0, description="position in 16th steps from the pattern start (24 ticks each); fractions allowed")
     tick: int | None = Field(default=None, ge=0, description="position in ticks (96 per beat); alternative to step")
@@ -129,6 +148,16 @@ class NoteEvent(BaseModel):
     concert: str | None = Field(default=None, description='note name the sound should sound at, e.g. "E3" (needs the sample pitch from the library)')
     velocity: int = Field(default=100, ge=1, le=127)
     duration: int = Field(default=24, ge=1, le=BAR_TICKS, description="ticks; audible only in key/legato play modes")
+
+    @model_validator(mode="after")
+    def _says_each_thing_once(self) -> "NoteEvent":
+        pitches = [k for k in ("note", "semitones", "concert") if getattr(self, k) is not None]
+        if len(pitches) > 1:
+            raise ValueError(f"a note event takes one kind of pitch, not {', '.join(pitches[:-1])} and {pitches[-1]}")
+        # describe_project shows every event with both, and such an event can be written again
+        if self.step is not None and self.tick is not None and round(self.step * STEP_TICKS) != self.tick:
+            raise ValueError(f"a note event takes step or tick, not both: step {self.step:g} and tick {self.tick} are different places")
+        return self
 
     def tick_value(self) -> int:
         if self.tick is not None:
@@ -185,7 +214,7 @@ class SidechainSource(BaseModel):
 
 
 class FxSpec(BaseModel):
-    type: Literal["off", "delay", "reverb", "distortion", "chorus", "filter", "compressor"] = "off"
+    type: Literal["off", "delay", "reverb", "distortion", "chorus", "filter", "compressor"] | None = Field(default=None, description="left out, the slot keeps the effect it has")
     x: float | None = Field(default=None, ge=0, le=1, description="knob X: delay length, reverb length, drive, modulation, cutoff, drive")
     y: float | None = Field(default=None, ge=0, le=1, description="knob Y: feedback, color, color, feedback, resonance, speed")
     output_compressor_drive: float | None = Field(default=None, ge=0, le=1)
@@ -222,10 +251,17 @@ def decode_pad(record: bytes) -> dict[str, Any]:
     return {"slot": struct.unpack_from("<H", record, 1)[0], "midi_channel": record[3],
             "trim_start": struct.unpack_from("<I", record, 4)[0], "trim_end": struct.unpack_from("<I", record, 8)[0],
             "sample_bpm": round(struct.unpack_from("<f", record, 12)[0], 2), "amplitude": record[16],
-            "pitch": struct.unpack_from("<b", record, 17)[0], "pan": struct.unpack_from("<b", record, 18)[0],
+            **_tuning(record), "pan": struct.unpack_from("<b", record, 18)[0],
             "attack": record[19], "release": record[20], "time_mode": TIME_MODES[record[21]] if record[21] < 4 else record[21],
             "choke": bool(record[22]), "play_mode": PLAY_MODES[record[23]] if record[23] < 3 else record[23],
             "root_note": record[24], "record_bytes": len(record)}
+
+
+def _tuning(record: bytes) -> dict[str, int]:
+    """Pitch and cents of a pad record as PadSpec takes them: the nearest semitone (no higher than 12) and the cents from there."""
+    semitones, cents = divmod(record[26] if len(record) > 26 else 0, 100)
+    pitch = struct.unpack_from("<b", record, 17)[0] + semitones
+    return {"pitch": pitch + 1, "cents": cents - 100} if cents > 50 and pitch < 12 else {"pitch": pitch, "cents": cents}
 
 
 def decode_pattern(payload: bytes) -> dict[str, Any]:
@@ -262,6 +298,19 @@ def _sidechain(fx: bytes) -> dict[str, Any]:
             "destinations": [g for g, w in words.items() if w & 0x8000], "length": round(length, 3), "shape": round(shape, 3)}
 
 
+def effect(tar: bytes) -> dict[str, Any]:
+    """The active effect of an archive and where its knobs stand: type, and x and y (0..1) unless it is "off" or one not known here."""
+    return _effect(member_payloads(tar).get("fx_settings", b""))
+
+
+def _effect(fx: bytes) -> dict[str, Any]:
+    if len(fx) < 12:
+        return {"type": "off"}
+    if not 1 <= fx[4] <= 6 or len(fx) < 100:
+        return {"type": FX_TYPES[fx[4]] if fx[4] < 7 else fx[4]}
+    return {"type": FX_TYPES[fx[4]], "x": struct.unpack_from("<f", fx, 12 + (fx[4] - 1) * 4)[0], "y": struct.unpack_from("<f", fx, 76 + (fx[4] - 1) * 4)[0]}
+
+
 def describe(tar: bytes) -> dict[str, Any]:
     """Everything the bridge can read in a project archive: assigned pads by label, decoded patterns, scenes, song, cursor, BPM,
     fader assignment and base values, the effect, the output compressor and the sidechain."""
@@ -287,10 +336,7 @@ def describe(tar: bytes) -> dict[str, Any]:
         out["fader_bases"] = _fader_bases(st)
     if "fx_settings" in files and len(files["fx_settings"]) >= 12:
         fx = files["fx_settings"]
-        out["fx"] = {"type": FX_TYPES[fx[4]] if fx[4] < 7 else fx[4]}
-        if 1 <= fx[4] <= 6 and len(fx) >= 100:
-            out["fx"]["x"] = round(struct.unpack_from("<f", fx, 12 + (fx[4] - 1) * 4)[0], 3)
-            out["fx"]["y"] = round(struct.unpack_from("<f", fx, 76 + (fx[4] - 1) * 4)[0], 3)
+        out["fx"] = {k: v if k == "type" else round(v, 3) for k, v in _effect(fx).items()}
         if len(fx) >= 144:
             drive, speed = struct.unpack_from("<2f", fx, 136)
             out["output_compressor"] = {"drive": round(drive, 3), "speed": round(speed, 3)}
@@ -319,7 +365,7 @@ def _pad_summary(pad: dict[str, Any], sound: dict[str, Any]) -> dict[str, Any]:
     out = {"slot": pad["slot"], **({"name": sound["name"]} if sound.get("name") else {})}
     if pad["trim_start"] or pad["trim_end"] != sound.get("frames"):
         out.update(trim_start=pad["trim_start"], trim_end=pad["trim_end"])
-    fields = ("sample_bpm", "amplitude", "pitch", "pan", "attack", "release", "time_mode", "choke", "play_mode", "midi_channel")
+    fields = ("sample_bpm", "amplitude", "pitch", "cents", "pan", "attack", "release", "time_mode", "choke", "play_mode", "midi_channel")
     out.update({k: pad[k] for k in fields if pad[k] != PadSpec.model_fields[k].default})
     if pad["root_note"] != pad["note"]:
         out["root_note"] = pad["root_note"]
@@ -369,12 +415,23 @@ def is_whole(tar: bytes) -> bool:
     return len(tar) - end >= 1024 and not any(tar[end:])
 
 
-# A write replaces the slot's files with the archive's, and the slot then reads back as the archive, byte for byte. Only the active
-# project has more: a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24, docs/spike-results.md).
+# A write replaces the slot's files with the archive's, and each then reads back byte for byte, but in the device's own order, that of
+# the files' names, whatever order they were sent in. Only the active project has more: a file for each of its 48 pads, also for those
+# the archive lacks (measured 2026-12-24, docs/spike-results.md).
 
 def _members(tar: bytes) -> dict[str, bytes | None]:
     """Every member's payload by name; None for a directory."""
     return {name: None if kind == "5" else tar[start: start + size] for name, start, size, kind in iter_members(tar)}
+
+
+def same_files(slot: bytes, wanted: bytes) -> bool:
+    """Whether both are whole archives of the same members, each with the same bytes, in whatever order."""
+    if slot == wanted:
+        return True
+    try:
+        return is_whole(slot) and is_whole(wanted) and len(list(iter_members(slot))) == len(list(iter_members(wanted))) and _members(slot) == _members(wanted)
+    except ValueError:              # a header that cannot be read
+        return False
 
 
 def holds(slot: bytes, wanted: bytes) -> tuple[bool, list[str]]:
@@ -486,6 +543,20 @@ def changes(base: bytes, new: bytes) -> dict[str, Any]:
     return out
 
 
+PAD_FIELDS = tuple(k for k in PadSpec.model_fields if k not in ("group", "pad"))
+
+
+def pad_changes(base: bytes, new: bytes, pads: list[PadSpec]) -> dict[str, Any]:
+    """For these pads, the fields that differ between two archives, before and after. A pad without a sound counts as one with the defaults."""
+    before, after = describe(base)["pads"], describe(new)["pads"]
+    out = {}
+    for key, pad in {f"{p.group}:{p.pad}": p for p in pads}.items():
+        blank = {k: PadSpec.model_fields[k].default for k in PAD_FIELDS} | {"slot": 0, "trim_end": 0, "root_note": pad.note}
+        a, b = before.get(key, blank), after.get(key, blank)
+        out[key] = {k: {"before": a[k], "after": b[k]} for k in PAD_FIELDS if a[k] != b[k]}
+    return out
+
+
 def find_settings_template(backup_root: str) -> bytes | None:
     """A genuine device-written settings member from the newest backup that has one (never fabricate one)."""
     candidates = sorted(glob.glob(os.path.join(backup_root, "*", "projects", "P*.tar")) + glob.glob(os.path.join(backup_root, "checkpoints", "*.tar")),
@@ -502,6 +573,87 @@ def find_settings_template(backup_root: str) -> bytes | None:
 
 
 # ----------------------------------------------------------------------------- compiling
+
+# Where a field stands in the pad record. The bridge does not know what byte 25 and the bytes from 27 on are.
+PAD_BYTES = {"slot": (1, 3), "midi_channel": (3, 4), "trim_start": (4, 8), "trim_end": (8, 12), "sample_bpm": (12, 16), "amplitude": (16, 17), "pitch": (17, 18),
+             "pan": (18, 19), "attack": (19, 20), "release": (20, 21), "time_mode": (21, 22), "choke": (22, 23), "play_mode": (23, 24), "root_note": (24, 25), "cents": (26, 27)}
+Kept = dict[str, tuple[bytes, set[str]]]        # pad member -> the record it has, and the fields to write into it
+
+
+def pad_member(group: str, label: str) -> str:
+    return f"pads/{group.lower()}/p{pad_member_number(label):02d}"
+
+
+def keep_unset(pads: list[PadSpec], base: bytes) -> tuple[list[PadSpec], Kept]:
+    """For writing only the fields that were given: the pads completed from the records the archive `base` has, and for each pad with a
+    sound its record and the fields to change in it. A pad without a sound gets the defaults for what was not given. The trim belongs to
+    the sample: when the slot changes and no trim is given, it is the whole new sample."""
+    files, out, kept = member_payloads(base), [], {}
+    for pad in pads:
+        name, given = pad_member(pad.group, pad.pad), pad.model_fields_set - {"group", "pad"}
+        if name in kept or any((p.group, p.pad) == (pad.group, pad.pad) for p in out):
+            raise ValueError(f"pad {pad.group} {pad.pad} is listed twice")
+        record = files.get(name, b"")
+        now = decode_pad(record) if len(record) >= 26 else {"slot": 0}
+        given = {k for k in given if k != "slot" or pad.slot is not None}
+        if not now["slot"]:
+            if "slot" not in given:
+                raise ValueError(f"pad {pad.group} {pad.pad} has no sound yet: give its slot")
+            out.append(PadSpec.model_validate(pad.model_dump(include=given | {"group", "pad"})))
+            continue
+        full = {**pad.model_dump(include=given), "group": pad.group, "pad": pad.pad, "slot": pad.slot if "slot" in given else now["slot"]}
+        if full["slot"] != now["slot"]:
+            given |= {"slot", "trim_start", "trim_end"}
+        elif {"trim_start", "trim_end"} & given:
+            full = {"trim_start": now["trim_start"], "trim_end": now["trim_end"] or None, **full}
+            given |= {"trim_start", "trim_end"}
+        else:
+            full["trim_end"] = 1                    # not written: the record keeps its trim
+        if {"pitch", "cents"} & given:              # one tuning in two bytes
+            full = {"pitch": now["pitch"], "cents": now["cents"], **full}
+            given |= {"pitch", "cents"}
+        out.append(PadSpec.model_validate(full))
+        kept[name] = (record, given)
+    return out, kept
+
+
+def _into_record(pad: dict[str, Any], record: bytes, fields: set[str]) -> bytes:
+    """The record with these fields of a document's pad, every other byte as it is."""
+    new, out = encode_pad(pad), bytearray(record)
+    for a, b in (PAD_BYTES[f] for f in fields):
+        out[a: b] = new[a: b]
+    return bytes(out)
+
+
+def _nearest(midi_note: float) -> int:
+    return math.floor(midi_note + 0.5)
+
+
+def tune_to_concert(spec: ProjectSpec, base: bytes, pitch_by_slot: dict[int, float]) -> tuple[ProjectSpec, dict[str, str]]:
+    """The spec with the cents that bring the sample of each pad played by `concert` names to its nearest semitone, and for each such
+    pad what was done. A pad whose cents were given is left alone, and so is one the spec does not list: its record is not written."""
+    listed = {(p.group, p.pad): p for p in spec.pads}
+    files, tuned, said = member_payloads(base), {}, {}
+    for group, label in sorted({(pat.group, ev.pad) for pat in spec.patterns for ev in pat.events if ev.concert is not None}):
+        pad, record = listed.get((group, label)), files.get(pad_member(group, label), b"")
+        now = decode_pad(record) if len(record) >= 26 else {"slot": 0, "cents": 0}
+        slot = pad.slot if pad else now["slot"]
+        native = pitch_by_slot.get(slot)
+        if native is None or pad and "cents" in pad.model_fields_set:
+            continue
+        cents = round((_nearest(native) - native) * 100)
+        measured = f"slot {slot} was measured {abs(cents)} cents {'above' if cents < 0 else 'below'} {NOTE_NAMES[_nearest(native) % 12]}{_nearest(native) // 12 - 1}"
+        if not cents or not pad and now["cents"] == cents:
+            continue
+        if pad is None:
+            said[f"{group}:{label}"] = f"not tuned, because the pad is not in the spec: {measured}; assign_pads with cents={cents} and keep_unset=True tunes it"
+        elif pad.pitch == -12 and cents < 0:
+            said[f"{group}:{label}"] = f"not tuned, because pitch -12 is the lowest: {measured}"
+        else:
+            tuned[(group, label)] = pad.model_copy(update={"cents": cents})
+            said[f"{group}:{label}"] = f"cents {cents:+d} for the concert notes: {measured}; give the pad cents to choose them yourself"
+    return spec.model_copy(update={"pads": [tuned.get((p.group, p.pad), p) for p in spec.pads]}) if tuned else spec, said
+
 
 def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], settings_template: bytes | None = None,
                 pitch_by_slot: dict[int, float] | None = None) -> dict[str, Any]:
@@ -538,8 +690,8 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
         elif pad.slot and trim_end is None:
             raise ValueError(f"slot {pad.slot} has no known length; pass trim_end or let the device layer look the slot up")
         pads.append({"group": pad.group, "pad": pad_member_number(pad.pad), "slot": pad.slot, "trimStart": pad.trim_start,
-                     "trimEnd": trim_end or 0, "sampleBpm": pad.sample_bpm, "amplitude": pad.amplitude, "pitch": pad.pitch,
-                     "pan": pad.pan, "attack": pad.attack, "release": pad.release, "timeMode": TIME_MODES.index(pad.time_mode),
+                     "trimEnd": trim_end or 0, "sampleBpm": pad.sample_bpm, "amplitude": pad.amplitude, "pitch": pad.stored_tuning[0],
+                     "pitchFraction": pad.stored_tuning[1], "pan": pad.pan, "attack": pad.attack, "release": pad.release, "timeMode": TIME_MODES.index(pad.time_mode),
                      "chokeGroup": 1 if pad.choke else 0, "playMode": PLAY_MODES.index(pad.play_mode), "rootNote": pad.root,
                      "midiChannel": pad.midi_channel})
     if pads:
@@ -563,7 +715,7 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
                 if native is None:
                     raise ValueError(f"event on {pat.group} {ev.pad!r} asks for concert pitch {ev.concert} but the library has no pitch for slot {slot}; "
                                      "use semitones or note, or index the slot (sync_library)")
-                note = root + int(round(note_number(ev.concert) - native))
+                note = root + note_number(ev.concert) - _nearest(native)
             else:
                 note = root
             if not 0 <= note <= 127:
@@ -572,7 +724,10 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
         automation = []
         for lane in pat.lanes:
             for pt in lane.points:
-                automation.append({"tick": pt.tick_value(), "parameterID": FADER_PARAMETERS.index(lane.parameter),
+                tick = pt.tick_value()
+                if tick >= pat.bars * BAR_TICKS:
+                    raise ValueError(f"{lane.parameter} lane point at tick {tick} is beyond the {pat.bars}-bar pattern {pat.id}")
+                automation.append({"tick": tick, "parameterID": FADER_PARAMETERS.index(lane.parameter),
                                    "value": int(round(pt.value * 32767))})
         entry: dict[str, Any] = {"id": pat.id, "bars": pat.bars, "events": events}
         if automation:
@@ -655,48 +810,55 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
         doc["settings"] = settings
 
     if spec.fx is not None:
-        fx: dict[str, Any] = {"type": spec.fx.type}
+        fx: dict[str, Any] = {} if spec.fx.type is None else {"type": spec.fx.type}       # without a type the compiler keeps the slot's
         params = {k: v for k, v in (("x", spec.fx.x), ("y", spec.fx.y)) if v is not None}
         if params:
             if spec.fx.type == "off":
                 raise ValueError("fx x/y need a non-off fx type")
+            if spec.fx.type is None and effect(base)["type"] == "off":
+                raise ValueError("fx x and y move the knobs of the effect the slot has, and its effect is off: give a type")
             fx["parameters"] = params
         comp = {k: v for k, v in (("drive", spec.fx.output_compressor_drive), ("speed", spec.fx.output_compressor_speed)) if v is not None}
         if comp:
             fx["outputCompressor"] = comp
+        side: dict[str, Any] = {k: v for k, v in (("length", spec.fx.sidechain_length), ("shape", spec.fx.sidechain_shape)) if v is not None}
         if spec.fx.sidechain_sources or spec.fx.sidechain_destinations or spec.fx.clear_sidechain:
             routing: dict[str, dict[str, Any]] = {g: {"sourcePads": [], "destination": False} for g in "ABCD"}   # unnamed groups are cleared
             for src in spec.fx.sidechain_sources:
                 routing.setdefault(src.group, {}).setdefault("sourcePads", []).append(pad_member_number(src.pad))
             for g in spec.fx.sidechain_destinations:
                 routing.setdefault(g, {})["destination"] = True
-            side: dict[str, Any] = {"routing": routing}
-            if spec.fx.sidechain_length is not None:
-                side["length"] = spec.fx.sidechain_length
-            if spec.fx.sidechain_shape is not None:
-                side["shape"] = spec.fx.sidechain_shape
+            side["routing"] = routing
+        if side:                                        # without a routing the slot's stays
             fx["sidechain"] = side
         doc["fxSettings"] = fx
     return doc
 
 
 def compile_spec(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], settings_template: bytes | None = None,
-                 pitch_by_slot: dict[int, float] | None = None) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
-    """The archive a spec makes of the slot's current one, the document in between, and what changes in the slot."""
+                 pitch_by_slot: dict[int, float] | None = None, kept: Kept | None = None) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+    """The archive a spec makes of the slot's current one, the document in between, and what changes in the slot. `kept` comes from
+    keep_unset(): of those pads only the fields named there are written."""
     if not is_whole(base):
         raise ValueError("the slot holds only a part of a project archive (a write to it was cut short), and building on that would lose the rest: "
                          "put a whole one back first (restore_checkpoint)")
+    spec, tuning = tune_to_concert(spec, base, pitch_by_slot or {})
     doc = to_document(spec, base, frames_by_slot, settings_template, pitch_by_slot=pitch_by_slot)
+    if kept:
+        whole, records = [], []
+        for pad in doc["pads"]:
+            name = f"pads/{pad['group'].lower()}/p{pad['pad']:02d}"
+            if name in kept:
+                records.append({"name": name, "base64": base64.b64encode(_into_record(pad, *kept[name])).decode("ascii")})
+            else:
+                whole.append(pad)
+        doc = {**doc, "pads": whole, "rawMembers": [*doc.get("rawMembers", []), *records]}
     tar = compile_project(doc, base_archive=base)
-    return tar, doc, changes(base, tar)
+    return tar, doc, {**changes(base, tar), **({"concert_tuning": tuning} if tuning else {})}
 
 
 def concert_slots(spec: ProjectSpec) -> bool:
     return any(ev.concert is not None for pat in spec.patterns for ev in pat.events)
-
-
-def referenced_slots(spec: ProjectSpec) -> set[int]:
-    return {p.slot for p in spec.pads if p.slot}
 
 
 def expected_events(spec_or_desc: dict[str, Any], bpm: float, bars_window: int) -> list[dict[str, Any]]:

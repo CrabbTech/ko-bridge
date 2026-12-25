@@ -88,6 +88,15 @@ def test_guides_and_human_steps_over_mcp():
     anyio.run(go)
 
 
+@pytest.mark.parametrize("tool, args", [("upload_sound", {"wav_path": "x.wav"}), ("upload_sounds", {"wav_paths": ["x.wav"]})])
+def test_a_peak_above_full_scale_is_refused_by_both_uploads(tool, args):
+    async def go():
+        async with Client(srv._server) as c:
+            return await c.call_tool(tool, {**args, "normalize_dbfs": 0.5})
+    r = anyio.run(go)
+    assert r.is_error and "less than or equal to 0" in r.content[0].text
+
+
 def test_set_config_round_trip():
     out = srv.set_config(midi_clock="in", default_bpm=96.0, scratch_project=9)
     assert out == {"midi_clock": "in", "default_bpm": 96.0, "scratch_project": 9}
