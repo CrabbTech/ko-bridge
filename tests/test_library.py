@@ -29,6 +29,7 @@ def lib(isolated):
         with open(os.path.join(folder, f"{slot:03d}.pcm"), "wb") as f:
             f.write(pcm16(x))
         C.write_json(os.path.join(folder, f"{slot:03d}.json"), {"node": {"id": slot}, "metadata": {"name": name, "samplerate": 46875, "channels": channels, "sound.rootnote": 60}})
+    C.write_json(C.file_path("backups", "20260101-000000", "manifest.json"), {"sounds": {"count": len(SOUNDS), "downloaded": len(SOUNDS)}})
     out = srv.rebuild_library()
     assert out["indexed"] == out["records"] == len(SOUNDS)
     return L.Library()
@@ -113,13 +114,12 @@ def test_load_and_delete_on_the_connected_device(tmp_path):
     rid = srv.import_sounds([_hit(tmp_path)], tags=["test"], origin="synthesised in tests", license_note="none needed")[0]["id"]
     try:
         r = srv.load_sound(rid, wait=True)
-        cached = L.Library().get(r["slot"])["source"]["path"]
         try:
             assert r["identical"] and r["slot"] >= 602
             assert srv.describe_library_sound(str(r["slot"]))["category"] in ("hat_closed", "snare", "perc", "hat_open")
         finally:
             d = srv.delete_sound(r["slot"], acknowledge=DELETE_ACK.format(slot=r["slot"]))
-            os.remove(cached)
-        assert d["deleted"] and L.Library().get(r["slot"]) is None
+        assert d["deleted"] and d["kept_copy"]["library_id"] == rid, "the library has it already, as the import it was loaded from"
+        assert L.Library().get(r["slot"]) is None
     finally:
         srv.forget_sound(rid, delete_file=True)

@@ -27,7 +27,7 @@ TOOLS = {
               "get_take", "measure_take", "library_status", "search_sounds", "find_similar_sounds", "vibe_distance", "list_labels",
               "search_manual", "describe_library_sound", "critique_take", "job_status", "list_jobs"},
     "adds": {"upload_sounds", "load_sound", "backup_device", "import_sounds", "extract_sounds", "audition_sound", "play_notes", "record_audio", "cancel_job"},
-    "sets": {"set_config", "select_project", "tag_sound"},
+    "sets": {"set_config", "select_project", "tag_sound", "panic"},
     "replaces": {"delete_sound", "write_project", "assign_pads", "write_pattern", "restore_checkpoint", "forget_sound"},
     # upload_sound and chop_sample replace an occupied slot when acknowledged; chop_sample and
     # generate_lyria_chop_group write into a project; play_pattern and render_song rewrite scenes and put them back;
@@ -112,8 +112,9 @@ def test_project_spec_compiles_over_a_saved_archive():
     base = make_project(scenes=[[3, 1, 1, 4], [1, 1, 1, 1]], bpm=114.0)
     spec = PJ.ProjectSpec(bpm=100, pads=[PJ.PadSpec(group="C", pad=".", slot=600, trim_end=93750)],
                           patterns=[PJ.PatternSpec(group="C", number=2, bars=1, events=[PJ.NoteEvent(pad=".", step=0), PJ.NoteEvent(pad=".", step=8, velocity=80)],
-                                                   lanes=[PJ.Lane(parameter="lowpass", points=[PJ.LanePoint(step=0, value=1.0), PJ.LanePoint(step=8, value=0.4)])])])
-    tar, _doc = PJ.compile_spec(spec, base, {})
+                                                   lanes=[PJ.Lane(parameter="lowpass", points=[PJ.LanePoint(step=0, value=1.0), PJ.LanePoint(step=8, value=0.4)])])],
+                          scene=PJ.SceneSpec(patterns={"C": 2}))
+    tar, _doc, _changes = PJ.compile_spec(spec, base, {})
     desc = PJ.describe(tar)
     assert desc["bpm"] == 100.0
     assert desc["pads"]["C:."]["slot"] == 600 and desc["pads"]["C:."]["root_note"] == 60

@@ -3,6 +3,7 @@ import pytest
 
 from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133
+from ko_bridge.project import describe
 
 pytestmark = pytest.mark.device
 
@@ -30,17 +31,19 @@ def test_write_pattern_and_restore(scratch, before):
     try:
         r = srv.write_pattern(scratch, pattern, bpm=110, wait=True)
         assert r["identical"] is True and r["project"] == scratch
-        after = r["project_after"]
-        assert after["bpm"] == 110.0 and after["scenes"][0]["patterns"]["C"] == 2 and after["scene_cursor"] == 1
+        old, after = describe(before), srv.describe_project(scratch)
+        assert after["bpm"] == 110.0 and after["scenes"][0]["patterns"]["C"] == 2 and "C02" in [p["pattern"] for p in r["changes"].get("patterns", [])]
+        if old.get("scenes"):
+            assert after["scenes"][1:] == old["scenes"][1:] and (after["song"], after["scene_cursor"]) == (old["song"], old["scene_cursor"])
         c02 = after["patterns"]["C02"]
         assert len(c02["events"]) == 8 and c02["lanes"]["highpass"][1]["value"] == pytest.approx(0.6, abs=1e-3)
-        desc = srv.describe_project(scratch)
-        assert desc["patterns"]["C02"]["events"][0]["pad"] == "." and desc["bpm"] == 110.0
+        assert c02["events"][0]["pad"] == "."
         cps = srv.list_checkpoints(scratch)
         assert cps and cps[-1]["label"].startswith("before-C02")
         restored = srv.restore_checkpoint(scratch)
-        assert restored["identical"] is True
+        assert restored["identical"] is True and restored["changed"] is True and restored["restored"]["label"].startswith("before-C02")
         assert EP133().read_project(scratch)[0] == before, "the slot holds the saved archive again, byte for byte"
+        assert srv.restore_checkpoint(scratch)["changed"] is False, "asking again stays there"
     finally:
         ep = EP133(lock_owner="ko-bridge tests")
         if ep.read_project(scratch)[0] != before:

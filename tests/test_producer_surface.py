@@ -115,7 +115,7 @@ def test_pad_trim_default_is_the_rest_of_the_sample():
     base = make_project(scenes=1)
 
     def pad(**kw):
-        tar, _doc = PJ.compile_spec(PJ.ProjectSpec(pads=[PJ.PadSpec(group="C", pad=".", slot=600, **kw)]), base, {600: 93750})
+        tar, _doc, _changes = PJ.compile_spec(PJ.ProjectSpec(pads=[PJ.PadSpec(group="C", pad=".", slot=600, **kw)]), base, {600: 93750})
         return PJ.describe(tar)["pads"]["C:."]
 
     assert pad(trim_start=1000)["trim_end"] == 92750, "trim_end is a length: the rest of the sample, not the whole sample"

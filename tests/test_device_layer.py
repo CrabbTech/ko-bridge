@@ -17,7 +17,7 @@ from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133
 from ko_bridge.project import describe
 
-from .virtual_ep133 import EMPTY_PROJECT, make_project, noise, tone
+from .virtual_ep133 import EMPTY_PROJECT, make_project, noise, pcm16, tone
 
 PATTERN = {"group": "C", "number": 2, "bars": 1, "events": [{"pad": ".", "step": 0}, {"pad": ".", "step": 8, "velocity": 80}]}
 PAD = {"group": "A", "pad": "1", "slot": 1}
@@ -98,7 +98,7 @@ def test_delete_refuses_a_wrong_acknowledgement(virtual_device):
 
 @pytest.mark.parametrize("slot, factory", [(1, True), (599, True), (600, False)])
 def test_delete_spares_the_factory_banks_unless_told_otherwise(virtual_device, slot, factory):
-    virtual_device.put_sound(slot, b"\0\0", "here")
+    virtual_device.put_sound(slot, pcm16(tone(440, 0.01)), "here")
     ack = f"DELETE SOUND {slot}"
     if factory:
         with pytest.raises(ToolError, match="factory banks 1-599"):
@@ -106,7 +106,7 @@ def test_delete_spares_the_factory_banks_unless_told_otherwise(virtual_device, s
         with pytest.raises(ToolError, match="destructive"):
             srv.delete_sound(slot, acknowledge="yes", allow_factory=True)
         assert slot in virtual_device.sounds and virtual_device.operations == []
-    assert srv.delete_sound(slot, acknowledge=ack, allow_factory=factory) == {"slot": slot, "deleted": True}
+    assert srv.delete_sound(slot, acknowledge=ack, allow_factory=factory)["deleted"] is True
     assert slot not in virtual_device.sounds
 
 
@@ -124,6 +124,80 @@ def test_sync_brings_the_library_in_line_with_the_device(virtual_device):
     assert L.Library().get(500)["channels"] == 2 and L.Library().get(601)["samplerate"] == 26250 and L.Library().get(1)["name"] == "test kick"
     del virtual_device.sounds[600]
     assert srv.sync_library(wait=True)["forgotten"] == [600] and L.Library().get(600) is None
+
+
+def test_a_sound_the_library_lacks_is_filed_before_it_is_replaced(virtual_device, wav):
+    old = virtual_device.sounds[601]                    # 26,250 Hz, never indexed
+    r = srv.upload_sound(wav, slot=601, acknowledge_overwrite="OVERWRITE SOUND 601", wait=True)
+    names = virtual_device.names()
+    assert names.index("read_sound") < names.index("upload_sound")
+    kept = L.Library().get(r["kept_copy"]["library_id"])
+    assert kept["slot"] is None and kept["name"] == "test tone low" and kept["samplerate"] == 26250 and kept["source"]["path"] == r["kept_copy"]["file"]
+    assert r["kept_copy"]["note"] == f'load_sound("{kept["id"]}", slot=601, samplerate=26250, mono=True, acknowledge_overwrite="OVERWRITE SOUND 601") puts it back'
+    srv.load_sound(kept["id"], slot=601, samplerate=26250, mono=True, acknowledge_overwrite="OVERWRITE SOUND 601", wait=True)
+    assert virtual_device.sounds[601].pcm == old.pcm and virtual_device.sounds[601].metadata["name"] == "test tone low", "sample for sample"
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_a_deleted_sound_stays_in_the_library(virtual_device, isolated, known):
+    pcm = virtual_device.sounds[500].pcm                # stereo
+    if known:
+        srv.sync_library(wait=True)
+        srv.tag_sound("500", add=["favourite"])
+    done = len(virtual_device.operations)
+    out = srv.delete_sound(500, acknowledge="DELETE SOUND 500", allow_factory=True)
+    assert out["deleted"] and ("read_sound" in virtual_device.names()[done:]) is not known, "read only when the library lacks it"
+    lib = L.Library()
+    rec = lib.get(out["kept_copy"]["library_id"])
+    assert lib.get(500) is None and rec["slot"] is None and rec["channels"] == 2 and rec["user_tags"] == (["favourite"] if known else [])
+    assert not list((isolated / "library" / "pcm").glob("slot-500*")), "no file without a record"
+    assert srv.load_sound(rec["id"], slot=500, mono=False, wait=True)["identical"] and virtual_device.sounds[500].pcm == pcm
+    again = srv.delete_sound(500, acknowledge="DELETE SOUND 500", allow_factory=True)
+    assert again["kept_copy"]["library_id"] == rec["id"] and len([r for r in L.Library().records.values() if r["slot"] is None]) == 1, "one record, not one per round"
+
+
+@pytest.mark.parametrize("change", ["length", "content", "file gone"])
+def test_a_record_that_is_not_what_the_slot_holds_is_read_again(virtual_device, change):
+    srv.sync_library(wait=True)
+    srv.tag_sound("600", add=["the old one"])
+    new = virtual_device.sounds[600].pcm
+    if change == "file gone":
+        os.remove(L.Library().get(600)["source"]["path"])
+    else:                                               # resampled at the device: the library has not seen it
+        new = pcm16(tone(330, 0.2 if change == "content" else 0.1))
+        virtual_device.put_sound(600, new, "resampled")
+    out = srv.delete_sound(600, acknowledge="DELETE SOUND 600")
+    assert sf.read(out["kept_copy"]["file"], dtype="int16")[0].tobytes() == new
+    assert out["kept_copy"]["name"] == ("test tone" if change == "file gone" else "resampled") and L.Library().get(out["kept_copy"]["library_id"])["user_tags"] == []
+
+
+def test_without_the_copy_nothing_is_replaced_or_deleted(virtual_device, wav):
+    before = virtual_device.sounds[600].pcm
+    for call in (lambda: srv.delete_sound(600, acknowledge="DELETE SOUND 600"),
+                 lambda: srv.upload_sound(wav, slot=600, acknowledge_overwrite="OVERWRITE SOUND 600", wait=True)):
+        virtual_device.fail_next("read_sound", EPSysExError("timed out"))
+        with pytest.raises(ToolError, match="slot 600 was left as it is.*timed out"):
+            call()
+    assert virtual_device.sounds[600].pcm == before and not {"delete_sound", "upload_sound"} & set(virtual_device.names())
+
+
+def test_a_replacement_that_fails_says_where_the_old_sound_is(virtual_device, wav):
+    virtual_device.interrupt_next("upload_sound")
+    with pytest.raises(ToolError, match=r"timed out.*What slot 600 held before is in the library: load_sound\(\"wav-"):
+        srv.upload_sound(wav, slot=600, acknowledge_overwrite="OVERWRITE SOUND 600", wait=True)
+
+
+def test_a_library_sound_on_the_device_keeps_what_is_known_about_it(virtual_device, wav):
+    rid = srv.import_sounds([wav], tags=["Dusty"], origin="a tape")[0]["id"]
+    lib = L.Library()
+    lib.records[rid].update(description="a hiss from a tape", category="texture", label_source="brief")
+    lib.save()
+    for r in (srv.load_sound(rid, wait=True), srv.upload_sound(L.Library().get(rid)["source"]["path"], normalize_dbfs=-3.0, wait=True)):
+        rec = L.Library().get(r["slot"])
+        assert (rec["description"], rec["category"], rec["user_tags"], rec["source"]["origin"]) == ("a hiss from a tape", "texture", ["Dusty"], "a tape")
+    assert srv.delete_sound(602, acknowledge="DELETE SOUND 602")["kept_copy"]["library_id"] == rid
+    other = srv.delete_sound(603, acknowledge="DELETE SOUND 603")["kept_copy"]["library_id"]
+    assert other != rid and L.Library().get(other)["description"] == "a hiss from a tape", "normalised, so another sound"
 
 
 # ----------------------------------------------------------------------------- project writes
@@ -180,8 +254,9 @@ def test_a_write_changes_what_it_names_and_nothing_else(virtual_device):
     r = srv.write_project(1, {"bpm": 99, "pads": [PAD]}, wait=True)
     after = member_payloads(virtual_device.projects[1])
     assert {n for n in after if after[n] != before.get(n)} == {"settings", "pads/a/p07"} and set(after) == set(before)
-    assert r["identical"] and r["project_after"] == describe(virtual_device.projects[1]) and r["project_after"]["bpm"] == 99.0
-    assert r["project_after"]["pads"]["A:1"]["trim_end"] == virtual_device.sounds[1].frames, "the whole sample, looked up on the device"
+    assert r["identical"] and r["changes"] == {"pads": ["A:1"], "scenes": {"before": 3, "after": 3}, "bpm": {"before": 126.0, "after": 99.0}}
+    assert "project_after" not in r and "document" not in r
+    assert describe(virtual_device.projects[1])["pads"]["A:1"]["trim_end"] == virtual_device.sounds[1].frames, "the whole sample, looked up on the device"
 
 
 @pytest.mark.parametrize("tool", ["write_project", "assign_pads", "write_pattern"])
@@ -219,7 +294,7 @@ def test_a_trim_past_the_end_is_refused_and_one_to_the_end_survives(virtual_devi
     frames = virtual_device.sounds[600].frames
     pad = {"group": "C", "pad": "0", "slot": 600, "trim_start": 1000}
     r = srv.assign_pads(9, [pad], wait=True)
-    assert r["identical"] and r["project_after"]["pads"]["C:0"]["trim_end"] == frames - 1000
+    assert r["identical"] and describe(virtual_device.projects[9])["pads"]["C:0"]["trim_end"] == frames - 1000
     with pytest.raises(ToolError, match="beyond the end"):
         srv.assign_pads(9, [{**pad, "trim_start": frames}], wait=True)
     with pytest.raises(ToolError, match="exceeds|read back differently"):    # the device would reset the pad: never reported as written
@@ -300,12 +375,35 @@ def test_an_interrupted_backup_has_no_manifest(virtual_device, isolated, operati
     with pytest.raises(ToolError, match="timed out"):
         srv.backup_device(wait=True)
     root, = [p for p in (isolated / "backups").iterdir() if p.name != "checkpoints"]
-    assert (root / "projects" / "P01.tar").is_file() and not (root / "manifest.json").exists()
+    assert root.name.endswith(".partial") and (root / "projects" / "P01.tar").is_file() and not (root / "manifest.json").exists()
+    with pytest.raises(ToolError, match="no complete backup"):
+        srv.rebuild_library()
+    with pytest.raises(ToolError, match="is not a complete backup"):
+        srv.rebuild_library(str(root))
 
 
-# ----------------------------------------------------------------------------- wrong today, to be fixed
+def test_the_library_is_rebuilt_from_the_newest_complete_backup(virtual_device, isolated):
+    good = Path(srv.backup_device(wait=True)["path"])
+    virtual_device.fail_next("read_sound", EPSysExError("timed out"), after=2)
+    with pytest.raises(ToolError, match="timed out"):
+        srv.backup_device(wait=True)
+    srv.backup_device(sounds=False, wait=True)
+    backups = isolated / "backups"
+    cut = backups / "20990101-000000"                        # as an earlier version left one: sounds, and no manifest
+    (cut / "sounds").mkdir(parents=True)
+    assert srv.rebuild_library()["backup"] == str(good) and len(L.Library().records) == len(virtual_device.sounds)
+    with pytest.raises(ToolError, match="no manifest.json, so it was cut short"):
+        srv.rebuild_library(str(cut))
+    (cut / "manifest.json").write_text(json.dumps({"sounds": {"count": 7, "total_bytes": 1}}))       # the shape of scripts/backup_projects.py
+    with pytest.raises(ToolError, match="lists 7 sounds, and nothing says"):
+        srv.rebuild_library(str(cut))
+    assert srv.rebuild_library()["backup"] == str(good)
+    (cut / "sounds-summary.json").write_text("{}")
+    assert srv.rebuild_library()["backup"] == str(cut)
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="write_pattern replaces the scene list and the song by the one scene it points at the pattern")
+
+# ----------------------------------------------------------------------------- what a write leaves alone, and undoing it
+
 def test_write_pattern_keeps_the_other_scenes_and_the_song(virtual_device):
     before = describe(virtual_device.projects[1])
     srv.write_pattern(1, {**PATTERN, "number": 9}, wait=True)
@@ -315,14 +413,12 @@ def test_write_pattern_keeps_the_other_scenes_and_the_song(virtual_device):
     assert after["song"] == [1, 2, 3]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="set_scene=False still writes a scene list of one")
 def test_write_pattern_without_set_scene_leaves_the_scenes_alone(virtual_device):
     before = member_payloads(virtual_device.projects[1])["scenes"]
     srv.write_pattern(1, {**PATTERN, "number": 9}, set_scene=False, wait=True)
     assert member_payloads(virtual_device.projects[1])["scenes"] == before
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the next no-name restore takes what the first one replaced for the newest checkpoint")
 def test_restoring_twice_without_a_name_stays_at_the_state_before_the_last_write(virtual_device):
     srv.write_project(9, {"pads": [PAD]}, wait=True)
     before_b = virtual_device.projects[9]
@@ -334,7 +430,6 @@ def test_restoring_twice_without_a_name_stays_at_the_state_before_the_last_write
     assert after_b != before_b and [first == before_b, virtual_device.projects[9] == before_b] == [True, True]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the read-back saved after a failed check is newer than the checkpoint and is restored instead")
 def test_a_restore_without_a_name_never_takes_a_failed_readback(virtual_device):
     previous = virtual_device.projects[1]
     virtual_device.alter_readback(project=1)
@@ -344,7 +439,6 @@ def test_a_restore_without_a_name_never_takes_a_failed_readback(virtual_device):
     assert virtual_device.projects[1] == previous
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="write_project reloads before the caller looks at the comparison")
 def test_the_device_is_not_reloaded_onto_an_archive_that_failed_its_check(virtual_device):
     virtual_device.alter_readback(project=1)
     with pytest.raises(ToolError, match="read back differently"):

@@ -1,17 +1,22 @@
 """One call at a time on the device, and long work on a background job: what a second caller is told, what job_status says
-while a job runs, when it is done, when it failed, and where cancel_job stops it."""
+while a job runs, when it is done, when it failed, where cancel_job stops it, and what becomes of a call's work when the
+client cancels the call or the server ends."""
 import threading
+import time
 from types import SimpleNamespace
 
+import anyio
 import pytest
 import soundfile as sf
 from epsysex.devicelock import DeviceLockError
 from epsysex.sysex import EPSysExError
+from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import ep133 as E
 from ko_bridge import library as L
 from ko_bridge import server as srv
+from ko_bridge.jobs import Cancelled, Jobs, check
 
 from .conftest import finished
 from .virtual_ep133 import tone
@@ -118,7 +123,7 @@ def test_cancel_stops_a_backup_between_two_sounds(virtual_device, isolated):
     assert (st["status"], st["error"], st["result"]) == ("cancelled", "cancelled", None)
     assert [c["slot"] for c in virtual_device.calls("read_sound")] == [1, 100, 200], "the sound under way is finished, no other begun"
     root, = [p for p in (isolated / "backups").iterdir() if p.name != "checkpoints"]
-    assert (root / "sounds" / "200.pcm").is_file() and not (root / "manifest.json").exists()
+    assert root.name.endswith(".partial") and (root / "sounds" / "200.pcm").is_file() and not (root / "manifest.json").exists()
 
 
 def test_cancel_stops_a_crate_upload_between_two_sounds(virtual_device, crate):
@@ -133,3 +138,87 @@ def test_cancel_stops_a_crate_upload_between_two_sounds(virtual_device, crate):
     assert L.Library().get(603)["name"] == "chop 1" and L.Library().get(604) is None
     with pytest.raises(ToolError, match="no job"):
         srv.cancel_job("job-none")
+
+
+# ----------------------------------------------------------------------------- work a call waits for
+
+def test_a_cancelled_call_stops_its_work(virtual_device, isolated):
+    """Through the SDK: the client gives the call up while the third project is read, and the backup begins no fourth."""
+    hold = virtual_device.hold("read_project_archive", after=2)
+
+    async def go():
+        async with Client(srv._server) as c:
+            async with anyio.create_task_group() as group:
+                group.start_soon(c.call_tool, "backup_device", {"sounds": False, "wait": True})
+                while not hold.reached.is_set():
+                    await anyio.sleep(0.01)
+                assert [(j.kind, j.background) for j in srv.JOBS.running()] == [("backup_device", False)]
+                threading.Timer(0.2, hold.release).start()          # the client waits for the thread of the call it gave up
+                group.cancel_scope.cancel()
+            with anyio.fail_after(5):
+                while srv.JOBS.running():
+                    await anyio.sleep(0.01)
+    anyio.run(go)
+    assert len(virtual_device.calls("read_project_archive")) == 3 and not srv._device_lock.locked()
+
+
+def test_another_call_is_told_what_the_first_one_does(virtual_device):
+    hold = virtual_device.hold("read_project_archive")
+    first = threading.Thread(target=lambda: srv.backup_device(sounds=False, wait=True))
+    first.start()
+    assert hold.reached.wait(5)
+    with pytest.raises(ToolError, match=r"busy with another call \(backup_device 'backup', project 1"):
+        srv.describe_sound(600)
+    hold.release()
+    first.join(5)
+
+
+def test_stop_reaches_jobs_and_calls():
+    jobs, seen, ready = Jobs(), [], [threading.Event(), threading.Event()]
+
+    def work(i):
+        def run(job):
+            ready[i].set()
+            assert job.cancel.wait(5)
+            check(job.cancel)
+        return run
+
+    def call():
+        try:
+            jobs.run("test", "call", 1.0, work(1))
+        except Cancelled as e:
+            seen.append(str(e))
+    job = jobs.start("j1", "test", "job", 1.0, work(0))
+    waiting = threading.Thread(target=call)
+    waiting.start()
+    assert all(r.wait(5) for r in ready)
+    assert [j.background for j in jobs.stop()] == [True, False] and jobs.over is False
+    waiting.join(5)
+    while not job.done:
+        time.sleep(0.001)
+    assert seen == ["it was stopped before it was done"] and (job.status, job.error) == ("cancelled", "cancelled") and jobs.running() == []
+
+
+def test_a_job_that_fails_after_a_cancel_is_failed_and_not_cancelled():
+    jobs = Jobs()
+
+    def work(job):
+        job.cancel.wait(5)
+        raise RuntimeError("the scenes could not be put back")
+    job = jobs.start("j1", "test", "job", 1.0, work)
+    jobs.cancel("j1")
+    while not job.done:
+        time.sleep(0.001)
+    assert job.status == "failed" and "could not be put back" in job.error
+
+
+def test_the_server_lets_a_write_finish_before_it_ends(virtual_device, monkeypatch):
+    hold = virtual_device.hold("write_project_archive")
+    monkeypatch.setattr(srv._server, "run", lambda transport: None)
+    job_id = srv.write_project(1, {"bpm": 99}, wait=False)["job_id"]
+    assert hold.reached.wait(5)
+    threading.Timer(0.2, hold.release).start()
+    srv.run()
+    assert "reload_project" in virtual_device.names() and finished(job_id)["status"] == "done"
+    with pytest.raises(ToolError, match="about to end"):
+        srv.describe_project(1)

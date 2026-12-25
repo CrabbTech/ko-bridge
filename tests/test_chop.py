@@ -55,14 +55,15 @@ def chopped(scratch, tmp_path_factory):
                            patterns=[PatternSpec(group=GROUP, number=1, bars=BARS, events=state["events"]),
                                      PatternSpec(group="A", number=1, bars=1), PatternSpec(group="B", number=1, bars=1),
                                      PatternSpec(group="D", number=1, bars=1)],
-                           scene=SceneSpec(patterns={"A": 1, "B": 1, GROUP: 1, "D": 1}))
+                           scenes=[SceneSpec(patterns={"A": 1, "B": 1, GROUP: 1, "D": 1})])
         state["pattern_write"] = srv.write_project(scratch, spec, reload=True, wait=True)
         yield state
     finally:
         ep.write_project(scratch, before, "after-chop-tests", reload=True)
         now = {int(n["id"]) for n in ep.list_sounds()}
         if upload_slot in now and upload_slot not in occupied:
-            srv.delete_sound(upload_slot, acknowledge=DELETE_ACK.format(slot=upload_slot))
+            gone = srv.delete_sound(upload_slot, acknowledge=DELETE_ACK.format(slot=upload_slot))
+            srv.forget_sound(gone["kept_copy"]["library_id"], delete_file=True)
         if active_before and active_before != scratch:
             ep.select_project(active_before)
 

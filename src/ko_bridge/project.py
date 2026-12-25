@@ -20,8 +20,9 @@ import re
 import struct
 from typing import Any, Literal
 
-from epsysex.compile import compile_project
-from epsysex.tar import iter_members, member_payloads
+from epsysex.compile import (SCENE_CHUNK_SIZE, SCENE_CURSOR_OFFSET, SCENE_HEADER_SIZE, SCENES_SIZE, SONG_ENTRIES_OFFSET, SONG_LENGTH_OFFSET,
+                             compile_project)
+from epsysex.tar import iter_members, member_payloads, patch_member_in_place, tar_padding
 from pydantic import BaseModel, Field
 
 PPQN = 96
@@ -175,7 +176,7 @@ class PatternSpec(BaseModel):
 class SceneSpec(BaseModel):
     """Which pattern each group plays; groups left out keep that scene's current reference (or scene 1's, or an empty pattern)."""
     patterns: dict[Group, int] = Field(default_factory=dict, description="group -> pattern number")
-    time_signature: list[int] = Field(default=[4, 4], min_length=2, max_length=2)
+    time_signature: list[int] = Field(default=[4, 4], min_length=2, max_length=2, description="left out of `scene`, scene 1 keeps its own")
 
 
 class SidechainSource(BaseModel):
@@ -207,10 +208,10 @@ class ProjectSpec(BaseModel):
     bpm: float | None = Field(default=None, ge=40, le=399)
     pads: list[PadSpec] = []
     patterns: list[PatternSpec] = []
-    scene: SceneSpec | None = Field(default=None, description="set scene 1; None keeps the slot's scenes untouched unless patterns are written")
-    scenes: list[SceneSpec] = Field(default=[], description="scenes 1..N in order (an arrangement); overrides `scene`")
-    song: list[int] = Field(default=[], description="song order as 1-based scene numbers, played by the device's own song mode")
-    current_scene: int | None = Field(default=None, ge=1, le=99, description="the scene external MIDI START plays (default 1 when scenes are written; alone, it moves the cursor and keeps the scenes)")
+    scene: SceneSpec | None = Field(default=None, description="point scene 1 at these patterns for the groups named; every other scene, the song and the cursor stay. With neither `scene` nor `scenes` the scenes stay as they are, also when patterns are written (a slot without any scene gets scene 1 from them)")
+    scenes: list[SceneSpec] = Field(default=[], description="scenes 1..N in order (an arrangement); REPLACES the whole scene list, so scenes beyond N are removed; overrides `scene`")
+    song: list[int] = Field(default=[], description="song order as 1-based scene numbers, played by the device's own song mode (left out, it stays; [1] when `scenes` is given)")
+    current_scene: int | None = Field(default=None, ge=1, le=99, description="the scene external MIDI START plays (left out, it stays; 1 when `scenes` is given)")
     fader_bases: list[FaderBase] = Field(default=[], description="group fader base positions and assignment (settings member)")
     fx: FxSpec | None = None
 
@@ -300,21 +301,97 @@ def scene_one(tar: bytes) -> dict[str, int]:
     return scene_refs(tar, 1)
 
 
+def is_whole(tar: bytes) -> bool:
+    """False for an archive that was cut short: a whole one ends with 1024 zero bytes after its last member."""
+    end = 0
+    for _name, start, size, _type in iter_members(tar):
+        end = start + size + tar_padding(size)
+    return len(tar) - end >= 1024 and not any(tar[end:])
+
+
+def _scene_at(number: int) -> int:
+    """Where the six bytes of a scene (four pattern references, time signature) start in the scenes member."""
+    return SCENE_HEADER_SIZE + (number - 1) * SCENE_CHUNK_SIZE
+
+
+def _scenes_member(tar: bytes) -> tuple[bytes, list[int]]:
+    """The scenes member and the numbers of its defined scenes, (b"", []) when there is none."""
+    sc = member_payloads(tar).get("scenes", b"")
+    if len(sc) != SCENES_SIZE:
+        return b"", []
+    return sc, [n for n in range(1, 100) if any(sc[_scene_at(n): _scene_at(n) + 4])]
+
+
 def scenes_from_base(tar: bytes) -> tuple[list["SceneSpec"], list[int]]:
-    """Every defined scene of an archive as SceneSpecs, plus its song order (for cursor-only rewrites)."""
-    files = member_payloads(tar)
-    sc = files.get("scenes")
-    if sc is None or len(sc) != 712:
-        return [], []
-    scenes = []
-    for i in range(99):
-        chunk = sc[7 + i * 6: 13 + i * 6]
-        if not any(chunk[:4]):
-            break
-        scenes.append(SceneSpec(patterns={g: chunk[j] for j, g in enumerate("ABCD") if chunk[j]}, time_signature=[chunk[4] or 4, chunk[5] or 4]))
-    length = sc[7 + 99 * 6 + 11]
-    song = [int(b) for b in sc[7 + 99 * 6 + 12: 7 + 99 * 6 + 12 + length] if b]
-    return scenes, song
+    """Every defined scene of an archive as SceneSpecs, plus its song order, for whoever writes the scene list anew. A list
+    cannot say that a scene between two others is undefined, so an archive with such a gap is refused."""
+    sc, defined = _scenes_member(tar)
+    gap = sorted(set(range(1, max(defined, default=0))) - set(defined))
+    if gap:
+        raise ValueError(f"scene {', '.join(map(str, gap))} is not defined but scene {defined[-1]} is: the scene list cannot be rewritten without "
+                         "losing or renumbering the scenes after the gap")
+    chunks = [sc[_scene_at(n): _scene_at(n + 1)] for n in defined]
+    scenes = [SceneSpec(patterns={g: c[j] for j, g in enumerate("ABCD") if c[j]}, time_signature=[c[4] or 4, c[5] or 4]) for c in chunks]
+    return scenes, [int(b) for b in _song(sc) if b]
+
+
+def _song(sc: bytes) -> bytes:
+    return sc[SONG_ENTRIES_OFFSET: SONG_ENTRIES_OFFSET + sc[SONG_LENGTH_OFFSET]] if sc else b""
+
+
+def scene_in_front(tar: bytes, scene: int) -> bytes:
+    """The archive with `scene` copied over scene 1 and the cursor on 1, every other byte as it is.
+
+    Measured 2026-10-16: with the device on its normal screen, external START played scene 1 regardless of the cursor byte
+    (earlier the same day the cursor did select the scene), so both are set."""
+    sc, defined = _scenes_member(tar)
+    if scene not in defined:
+        raise ValueError(f"there is no scene {scene} (defined: {', '.join(map(str, defined)) or 'none'})")
+    out = bytearray(sc)
+    out[_scene_at(1): _scene_at(2)] = sc[_scene_at(scene): _scene_at(scene + 1)]
+    out[SCENE_CURSOR_OFFSET] = 1
+    return patch_member_in_place(tar, "scenes", bytes(out))
+
+
+def time_signature_note(desc: dict[str, Any], numbers) -> str | None:
+    """One sentence when any of these scenes of a describe() view is not in 4/4, which is all the bridge calculates with."""
+    odd = [f"scene {s['scene']} ({s['time_signature'][0]}/{s['time_signature'][1]})" for s in desc.get("scenes", [])
+           if s["scene"] in set(numbers) and s["time_signature"] != [4, 4]]
+    return f"not in 4/4: {', '.join(odd)}; bar lengths, the grading and the clock count assume 4/4 and may be wrong there" if odd else None
+
+
+def changes(base: bytes, new: bytes) -> dict[str, Any]:
+    """What a write does to the slot, from comparing what the two archives hold; only what differs is listed."""
+    before, after = describe(base), describe(new)
+    out: dict[str, Any] = {}
+
+    def differs(key: str, a: Any, b: Any) -> None:
+        if a != b:
+            out[key] = {"before": a, "after": b}
+
+    written = [k for k, pad in after["pads"].items() if pad != before["pads"].get(k)]
+    cleared = [k for k in before["pads"] if k not in after["pads"]]
+    patterns = [{"pattern": k, "events": len(p["events"]), "change": "replaced" if k in before["patterns"] else "new"}
+                for k, p in sorted(after["patterns"].items()) if p != before["patterns"].get(k)]
+    out.update({k: v for k, v in (("pads", written), ("pads_cleared", cleared), ("patterns", patterns)) if v})
+    old, now = ({s["scene"]: s for s in d.get("scenes", [])} for d in (before, after))
+    changed = [n for n in now if n in old and now[n] != old[n]]
+    added = [n for n in now if n not in old]
+    out["scenes"] = {"before": len(old), "after": len(now), **{k: v for k, v in (("changed", changed), ("added", added), ("removed", [n for n in old if n not in now])) if v}}
+    differs("song", before.get("song"), after.get("song"))
+    differs("scene_cursor", before.get("scene_cursor"), after.get("scene_cursor"))
+    differs("bpm", before.get("bpm"), after.get("bpm"))
+    differs("fader_assignment", before.get("fader_assignment"), after.get("fader_assignment"))
+    differs("fx", before.get("fx"), after.get("fx"))
+    a, b = member_payloads(base), member_payloads(new)
+    if "fx" not in out and a.get("fx_settings") != b.get("fx_settings"):
+        out["fx"] = "sidechain, output compressor or the knobs of an effect that is off"      # nothing describe() shows
+    if "settings" in a and "fader_assignment" not in out and a["settings"][8:] != b["settings"][8:]:
+        out["fader_bases"] = "changed"
+    note = time_signature_note(after, changed + added)
+    if note:
+        out["time_signature"] = note
+    return out
 
 
 def find_settings_template(backup_root: str) -> bytes | None:
@@ -335,8 +412,10 @@ def find_settings_template(backup_root: str) -> bytes | None:
 # ----------------------------------------------------------------------------- compiling
 
 def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], settings_template: bytes | None = None,
-                write_scene_for_patterns: bool = True, pitch_by_slot: dict[int, float] | None = None) -> dict[str, Any]:
-    """Lower a ProjectSpec onto the slot's current archive as an epsysex ep.project.v1 document.
+                pitch_by_slot: dict[int, float] | None = None) -> dict[str, Any]:
+    """Lower a ProjectSpec onto the slot's current archive as an epsysex ep.project.v1 document. The document has a scene
+    list only when the spec has one or the slot has no scene yet; else the scenes member is patched in the bytes the spec
+    names (rawMembers), or left out of the document when it names none.
 
     `pitch_by_slot` gives each sample's native sounding pitch as a MIDI number (from the library) for `concert` events."""
     files = member_payloads(base)
@@ -408,32 +487,33 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
             entry["automation"] = automation
         patterns.append(entry)
 
+    authored = {p["id"] for p in patterns}
+
+    def add_missing(refs: dict[str, int]) -> None:
+        """A scene has to name a pattern of every group that exists: a silent group gets an empty pattern member."""
+        for g, n in refs.items():
+            if f"patterns/{g.lower()}{n:02d}" not in files and f"{g}{n:02d}" not in authored:
+                patterns.append({"id": f"{g}{n:02d}", "bars": 1, "events": []})
+                authored.add(f"{g}{n:02d}")
+
+    member, defined = _scenes_member(base)
     scene_list = list(spec.scenes)
-    base_song: list[int] = []
-    if not scene_list:
-        scene = spec.scene
-        if scene is None and spec.patterns and write_scene_for_patterns:
-            scene = SceneSpec(patterns={p.group: p.number for p in spec.patterns})
-        if scene is not None:
-            scene_list = [scene]
-        elif spec.current_scene is not None:           # cursor-only: keep every scene and the song, move the cursor
-            scene_list, base_song = scenes_from_base(base)
-            if not scene_list:
-                raise ValueError("current_scene alone needs a project that already has scenes")
+    if not scene_list and not defined:                  # the slot's first scene
+        if spec.scene is not None:
+            scene_list = [spec.scene]
+        elif spec.patterns:
+            scene_list = [SceneSpec(patterns={p.group: p.number for p in spec.patterns})]
+        elif spec.song or spec.current_scene is not None:
+            raise ValueError("song or current_scene alone needs a project that already has scenes")
     if scene_list:
-        authored = {p["id"] for p in patterns}
         chunks = []
         fallback = scene_one(base)
         for index, scene in enumerate(scene_list, start=1):
             current = scene_refs(base, index) or fallback
             refs = {g: scene.patterns.get(g) or current.get(g) or 1 for g in "ABCD"}
-            for g in "ABCD":
-                member = f"patterns/{g.lower()}{refs[g]:02d}"
-                if member not in files and f"{g}{refs[g]:02d}" not in authored:
-                    patterns.append({"id": f"{g}{refs[g]:02d}", "bars": 1, "events": []})   # a silent group: an empty pattern member
-                    authored.add(f"{g}{refs[g]:02d}")
+            add_missing(refs)
             chunks.append({"groupPatterns": [refs[g] for g in "ABCD"], "timeSignature": list(scene.time_signature)})
-        song = [int(s) for s in spec.song] or base_song or [1]
+        song = [int(s) for s in spec.song] or [1]
         if any(s < 1 or s > len(chunks) for s in song):
             raise ValueError(f"song {song} references a scene outside 1..{len(chunks)}")
         cursor = spec.current_scene if spec.current_scene is not None else 1
@@ -442,6 +522,30 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
         doc["scenes"] = chunks
         doc["song"] = song
         doc["currentScene"] = cursor
+    elif spec.scene is not None or spec.song or spec.current_scene is not None:
+        patched = bytearray(member)
+        if spec.scene is not None:
+            current = scene_refs(base, 1)
+            refs = {g: spec.scene.patterns.get(g) or current.get(g) or 1 for g in "ABCD"}
+            add_missing(refs)
+            patched[_scene_at(1): _scene_at(1) + 4] = bytes(refs.values())
+            if "time_signature" in spec.scene.model_fields_set:
+                if not all(1 <= v <= 255 for v in spec.scene.time_signature):
+                    raise ValueError(f"time_signature {spec.scene.time_signature} is outside 1..255")
+                patched[_scene_at(1) + 4: _scene_at(2)] = bytes(spec.scene.time_signature)
+            defined = sorted({1, *defined})
+        for what, numbers in (("song", spec.song), ("current_scene", [spec.current_scene] if spec.current_scene is not None else [])):
+            unknown = [n for n in numbers if n not in defined]
+            if unknown:
+                raise ValueError(f"{what} names scene {unknown[0]}, which is not one of the project's scenes ({', '.join(map(str, defined))})")
+        if spec.song:
+            if len(spec.song) > SCENES_SIZE - SONG_ENTRIES_OFFSET:
+                raise ValueError(f"a song has at most {SCENES_SIZE - SONG_ENTRIES_OFFSET} positions, not {len(spec.song)}")
+            patched[SONG_LENGTH_OFFSET] = len(spec.song)
+            patched[SONG_ENTRIES_OFFSET:] = bytes(spec.song).ljust(SCENES_SIZE - SONG_ENTRIES_OFFSET, b"\0")
+        if spec.current_scene is not None:
+            patched[SCENE_CURSOR_OFFSET] = spec.current_scene
+        doc["rawMembers"] = [{"name": "scenes", "base64": base64.b64encode(patched).decode("ascii")}]
     if patterns:
         doc["patterns"] = patterns
 
@@ -485,9 +589,14 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
 
 
 def compile_spec(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], settings_template: bytes | None = None,
-                 pitch_by_slot: dict[int, float] | None = None) -> tuple[bytes, dict[str, Any]]:
+                 pitch_by_slot: dict[int, float] | None = None) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+    """The archive a spec makes of the slot's current one, the document in between, and what changes in the slot."""
+    if not is_whole(base):
+        raise ValueError("the slot holds only a part of a project archive (a write to it was cut short), and building on that would lose the rest: "
+                         "put a whole one back first (restore_checkpoint)")
     doc = to_document(spec, base, frames_by_slot, settings_template, pitch_by_slot=pitch_by_slot)
-    return compile_project(doc, base_archive=base), doc
+    tar = compile_project(doc, base_archive=base)
+    return tar, doc, changes(base, tar)
 
 
 def concert_slots(spec: ProjectSpec) -> bool:

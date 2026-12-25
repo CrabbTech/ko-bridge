@@ -38,5 +38,6 @@ def test_upload_verify_and_delete(tmp_path):
         assert srv.describe_sound(r["slot"])["frames"] == r["frames"], "still there after the refusal"
     finally:
         d = srv.delete_sound(r["slot"], acknowledge=DELETE_ACK.format(slot=r["slot"]))
+        srv.forget_sound(d["kept_copy"]["library_id"], delete_file=True)
     assert d["deleted"] is True
     assert r["slot"] in srv.list_sounds(refresh=True)["free_slots_600_plus"]

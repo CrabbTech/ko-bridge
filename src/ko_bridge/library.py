@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import time
+import zlib
 from typing import Any, Literal
 
 import numpy as np
@@ -588,6 +589,21 @@ def _whole_then_varied(rows: list[dict[str, Any]], m: np.ndarray, sr: int, count
 
 # ----------------------------------------------------------------------------- the index
 
+def backup_flaw(folder: str) -> str | None:
+    """Why a folder is not a complete backup with sounds, or None. backup_device writes manifest.json last, with the number of
+    sounds it saved; scripts/backup_projects.py writes one without that number before scripts/backup_sounds.py fetches the
+    sounds, and there sounds-summary.json is what comes last."""
+    if not os.path.isdir(os.path.join(folder, "sounds")):
+        return "it has no sounds folder"
+    manifest = C.read_json(os.path.join(folder, "manifest.json"))
+    if not isinstance(manifest, dict):
+        return "it has no manifest.json, so it was cut short"
+    sounds = manifest.get("sounds")
+    if isinstance(sounds, dict) and "count" in sounds and sounds.get("downloaded") != sounds["count"] and not os.path.exists(os.path.join(folder, "sounds-summary.json")):
+        return f"its manifest lists {sounds['count']} sounds, and nothing says that they were all saved"
+    return None
+
+
 class Library:
     def __init__(self, path: str | None = None):
         self.path = path or index_path()
@@ -623,12 +639,15 @@ class Library:
         return rec
 
     def rebuild_from_backup(self, backup_dir: str | None = None) -> dict[str, Any]:
-        """Index every slot of a backup (default: the newest one with a sounds/ folder)."""
+        """Index every slot of a complete backup with sounds (default: the newest one)."""
         if backup_dir is None:
-            dirs = sorted(d for d in glob.glob(os.path.join(C.HOME, "backups", "*")) if os.path.isdir(os.path.join(d, "sounds")))
+            dirs = sorted(d for d in glob.glob(os.path.join(C.HOME, "backups", "*")) if not d.endswith(".partial") and backup_flaw(d) is None)
             if not dirs:
-                raise FileNotFoundError("no backup with a sounds/ folder under ~/Music/ko-bridge/backups; run backup_device first")
+                raise FileNotFoundError(f"no complete backup with sounds under {os.path.join(C.HOME, 'backups')}; run backup_device first")
             backup_dir = dirs[-1]
+        elif flaw := backup_flaw(os.path.expanduser(backup_dir)):
+            raise ValueError(f"{backup_dir} is not a complete backup with sounds: {flaw}. Without a name the newest complete one is used")
+        backup_dir = os.path.expanduser(backup_dir)
         count = 0
         for meta_path in sorted(glob.glob(os.path.join(backup_dir, "sounds", "*.json"))):
             slot = int(os.path.basename(meta_path)[:3])
@@ -843,6 +862,7 @@ class Library:
         if source_record is not None:
             self.records.pop(f"slot-{slot:03d}", None)       # the tags of the sound that was in the slot before do not carry over
             source["origin"] = (src.get("source") or {}).get("origin")
+            source["record"] = src.get("id")
         rec = self.add_pcm(f"slot-{slot:03d}", pcm, samplerate, channels, name, slot, source, user_tags=src.get("user_tags"),
                            description=src.get("description"), category=src.get("category"), label_source=src.get("label_source"))
         self.save()
@@ -863,10 +883,7 @@ class Library:
         for slot in sorted(present - indexed):
             if stage:
                 stage(f"indexing slot {slot}")
-            pcm, _open = ep.client.read_sound(slot)
-            md = ep.client.get_sample_metadata(slot)
-            self.add_pcm(f"slot-{slot:03d}", pcm, int(md.get("samplerate", 46875) or 46875), int(md.get("channels", 1) or 1), md.get("name"), slot,
-                         {"kind": "device", "path": self._cache_pcm(slot, pcm), "time": time.strftime("%Y-%m-%d %H:%M:%S")}, md)
+            self._read_slot(ep, slot, ep.client.get_sample_metadata(slot))
             added.append(slot)
         gone = sorted(indexed - present)
         for slot in gone:
@@ -874,9 +891,66 @@ class Library:
         self.save()
         return {"added": added, "forgotten": gone, "on_device": len(present), "records": len(self.records)}
 
+    def _read_slot(self, ep, slot: int, md: dict[str, Any]) -> dict[str, Any]:
+        """Read a device slot, keep its audio on this computer and index it."""
+        pcm, _open = ep.client.read_sound(slot)
+        return self.add_pcm(f"slot-{slot:03d}", pcm, int(md.get("samplerate", 46875) or 46875), int(md.get("channels", 1) or 1), md.get("name"), slot,
+                            {"kind": "device", "path": self._cache_pcm(slot, pcm), "time": time.strftime("%Y-%m-%d %H:%M:%S")}, md)
+
+    def keep_slot(self, ep, slot: int) -> dict[str, Any]:
+        """Before a device slot is replaced or deleted: see to it that its sound is in the library as a record that is not on the
+        device. The slot is read unless its record has the audio already, with the length and the checksum the device reports.
+        A sound that came from a library record and is unchanged is that record; any other gets one of its own, with its WAV
+        under library/wav and all that was known about it. Returns that record's id, name and file, and the slot's rate and
+        channels."""
+        size, md = ep.client.stat(slot)["byteSize"], ep.client.get_sample_metadata(slot)
+
+        def audio(rec: dict[str, Any] | None) -> bytes | None:
+            path = ((rec or {}).get("source") or {}).get("path")
+            if not path or not os.path.exists(path):
+                return None
+            with open(path, "rb") as f:
+                pcm = f.read()
+            return pcm if len(pcm) == size and md.get("crc", zlib.crc32(pcm)) == zlib.crc32(pcm) else None
+
+        rec = self.get(slot)
+        pcm = audio(rec)
+        if pcm is None:
+            self.records.pop(f"slot-{slot:03d}", None)          # it is about another sound: its tags do not carry over
+            rec = self._read_slot(ep, slot, md)
+            pcm = open(rec["source"]["path"], "rb").read()
+            if len(pcm) != size:
+                raise RuntimeError(f"the slot has {size} bytes, but {len(pcm)} were read")
+        rate, channels = int(rec["samplerate"]), int(rec["channels"])
+        kept = self.records.get(rec["source"].get("record") or "")
+        if kept is None or not os.path.exists((kept.get("source") or {}).get("path") or ""):
+            kept = self._off_device(rec, pcm, rate, channels)
+        kept["user_tags"] = sorted({*kept.get("user_tags", []), *rec.get("user_tags", [])})
+        self.save()
+        return {"id": kept["id"], "name": kept.get("name"), "path": kept["source"]["path"], "samplerate": rate, "channels": channels}
+
+    def _off_device(self, rec: dict[str, Any], pcm: bytes, rate: int, channels: int) -> dict[str, Any]:
+        """A record that is not on the device with the sound of a slot's record, its audio sample for sample in a 16-bit WAV."""
+        import soundfile as sf
+
+        rid = "wav-" + hashlib.sha1(pcm + f"|{rate}|{channels}".encode()).hexdigest()[:10]
+        same = self.records.get(rid)
+        if same is not None and os.path.exists(same["source"]["path"]):
+            return same
+        path = os.path.join(C.folder("library", "wav"), f"{rid}-{re.sub(r'[^A-Za-z0-9_.-]', '_', rec.get('name') or rec['id'])[:40]}.wav")
+        sf.write(path, np.frombuffer(pcm, dtype="<i2").reshape(-1, channels), rate, subtype="PCM_16")
+        source = {"kind": "import", "path": path, "origin": rec["source"].get("origin"), "from_slot": rec["slot"], "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        return self.add_pcm(rid, pcm, rate, channels, rec.get("name"), None, source, rec.get("device"), rec.get("user_tags"), rec.get("description"),
+                            rec.get("category"), rec.get("label_source"))
+
     def forget_slot(self, slot: int) -> None:
+        """Drop the record of a slot that was deleted, and the copy of its audio that belongs to the slot; keep_slot has made a
+        record of the sound before."""
         self.records.pop(f"slot-{slot:03d}", None)
         self.save()
+        path = os.path.join(C.HOME, "library", "pcm", f"slot-{slot:03d}.pcm")
+        if os.path.exists(path):
+            os.remove(path)
 
     # -- querying ---------------------------------------------------------------
     def get(self, key: str | int) -> dict[str, Any] | None:

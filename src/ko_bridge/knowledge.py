@@ -47,8 +47,11 @@ Musical & Chopping Rules (DO NOT synthesize raw math sine/saw WAVs or treat the 
 - Group faders slew over ~100 ms: pre-lead step jumps by 0.5 steps (12 ticks) using groove.compensate_fader_slew and
   never write 1/16th LFO spam on group faders (use live MIDI CC 12/13 or pitchwheel for fast modulation).
 
-Rules the bridge enforces: every write is checkpointed (restore_checkpoint undoes it); sound slots are never
-overwritten or deleted without the acknowledgement string; factory slots 1-599 are protected; system settings are
+Rules the bridge enforces: every project write is checkpointed and read back; when what is read back differs, the
+previous archive is put back and the write reports an error. restore_checkpoint(project) puts the slot back to its state
+before the last write that was asked for, however often it is called; older states go by name (list_checkpoints). Sound
+slots are never overwritten or deleted without the acknowledgement string, and what they held is copied into the library
+first (load_sound puts it back). panic() stops whatever plays or runs and silences the device. Factory slots 1-599 are protected; system settings are
 never touched (there is no protocol for them); one FILE operation at a time (long ones run as jobs: poll job_status)."""
 
 DEVICE = """EP-133 K.O. II as verified on Tyler's unit (128 MB edition, OS 2.5.x) on 2026-10-16; see docs/spike-results.md.
@@ -87,7 +90,8 @@ PROJECT_FORMAT = """write_project spec (JSON):
  "patterns": [ {"group": "C", "number": 1, "bars": 4,
                 "events": [ {"pad": ".", "step": 0, "velocity": 120}, {"pad": "0", "step": 8, "velocity": 100, "note": 63} ],
                 "lanes": [ {"parameter": "lowpass", "points": [ {"step": 0, "value": 1.0}, {"step": 15.5, "value": 0.4} ]} ]} ],
- "scene": {"patterns": {"C": 1}, "time_signature": [4, 4]},   // optional; defaults to the written patterns, other groups keep scene 1
+ "scene": {"patterns": {"C": 1}, "time_signature": [4, 4]},   // optional: changes scene 1 for the groups named, nothing else;
+                                   // without it the scenes stay as they are (a slot with no scene gets scene 1 from the patterns)
  "fader_bases": [ {"group": "C", "parameter": "fx", "value": 0.3} ],
  "fx": {"type": "reverb", "x": 0.4, "y": 0.5, "output_compressor_drive": 0.2, "clear_sidechain": true}   // the slot's routing survives a write unless cleared or replaced
 }
@@ -101,12 +105,12 @@ Melody on any sound (what KEYS mode does by hand): give an event "semitones" (of
 that sample; search_sounds shows each sound's pitch), or the raw "note" byte (the pad's root = native). Chords are the
 same idea on a chord sample: "liquid chord em7" at semitones -5 is Bm7. Use play_mode "key" with a release below 255 when
 note lengths should matter.
-Arrangements: "scenes": [ {"patterns": {"A": 1, "B": 1}}, {"patterns": {"A": 2}} ] writes scenes 1..N (groups left out keep
-their current reference, missing patterns become empty members), "song": [1, 2, 1] is the order the device's own song
+Arrangements: "scenes": [ {"patterns": {"A": 1, "B": 1}}, {"patterns": {"A": 2}} ] writes scenes 1..N and removes any beyond N
+(groups left out keep their current reference, missing patterns become empty members), "song": [1, 2, 1] is the order the device's own song
 mode plays (hold MAIN + ENTER for the song list editor, SHIFT+PLAY plays from the start), "current_scene" is the cursor byte. The Mac's
 START plays scene 1 on this unit (the cursor byte selected the scene earlier the same day, so the device's own screen
 state decides); render_song and play_pattern(scene=n) therefore copy the wanted scene into scene 1 for the play and
-restore the list afterwards. Unmentioned pads, patterns and members survive."""
+put the slot's archive back afterwards, however the play ends. Unmentioned pads, patterns and members survive."""
 
 HUMAN_STEPS = {
     "system_settings": "System settings: press SHIFT+ERASE. Navigate with - and + and ENTER, or type a setting's code on the pads (e.g. 1 0 1); the display shows the new value briefly. SHIFT+ENTER goes back a page; MAIN returns to the normal screen.",

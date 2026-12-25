@@ -31,11 +31,11 @@ def playing(scratch):
                               lanes=[Lane(parameter="lowpass", points=[LanePoint(tick=0, value=1.0), LanePoint(tick=384, value=0.43),
                                                                          LanePoint(tick=768, value=1.0)])]),
                   PatternSpec(group="A", number=1, bars=1), PatternSpec(group="B", number=1, bars=1), PatternSpec(group="D", number=1, bars=1)],
-        scene=SceneSpec(patterns={"A": 1, "B": 1, "C": 1, "D": 1}))
-    srv.write_project(scratch, spec, reload=True, wait=True)
+        scenes=[SceneSpec(patterns={"A": 1, "B": 1, "C": 1, "D": 1})])       # the whole list, so the cursor is on scene 1 whatever the slot held
+    written_over = srv.write_project(scratch, spec, reload=True, wait=True)["checkpoint"]
     time.sleep(srv.SETTLE_SECONDS)
     yield scratch
-    srv.restore_checkpoint(scratch)
+    srv.restore_checkpoint(scratch, written_over)
     if active_before and active_before != scratch:
         ep.select_project(active_before)
 
