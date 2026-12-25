@@ -387,3 +387,47 @@ on a held, steady test tone, which is a false alarm.
 
 Not measured: CC 12 and 13 on a channel other than 1; what the other five effects do with X and Y beyond the names of their knobs;
 whether sustain and bend act in the device's own keys mode; a pad whose own channel is also the device's.
+
+## Addendum 2026-12-25: Lyria 4 stem edits against Google's documentation
+
+Google's pages for Lyria 4 (the music generation guide, the prompt guide and the model page at ai.google.dev/gemini-api/docs) were read
+in full and compared with the 23 requests of 24 December; 13 more requests then used Google's own wordings. 36 requests in all, 14
+accepted ($1.40), 22 refused with the code `recitation` and not billed.
+
+**Documented.** The call the bridge makes is the documented one: `lyria-4` on API version `v1beta`, `interactions.create`, an edit
+through `previous_interaction_id`, WAV through `response_format`. One stem for each request: isolate, remove, add or swap. Pieces stay
+editable for 55 days; a reference clip sent through the Files API ends that after 48 hours. Filters check the prompt, an uploaded clip
+and the generated song, and a blocked request carries one of five codes (`prohibited_content`, `recitation`, `safety`, `blocklist`,
+`content_blocked`) and is not billed. Results differ between calls with the same prompt. A song is about 45 seconds to 5 minutes long.
+A reference clip can be used in two ways, chosen by the wording: as the style of a new piece, of which about 30 seconds are used, or
+kept on its own timeline while something is built around it. The bridge offers the first.
+
+**Measured.** Two pieces were edited: a 45 s groove of drums, bass guitar and electric piano, and the 90 s synthwave song with a singer
+that Google's guide uses as its example, made from the guide's own prompt.
+
+| The result would contain | Accepted | Requests |
+| --- | --- | --- |
+| Drums alone | 0 of 14 | 13 edits in eight wordings, among them the guide's own "Isolate only the drum kit and percussion." four times, twice on the guide's own song; 1 new piece following a reference clip |
+| Bass alone | 2 of 9 | one wording accepted twice and refused once; the guide's pattern refused on both pieces; once from an uploaded clip |
+| Drums and bass (electric piano removed) | 0 of 1 | the guide's pattern |
+| One melodic part alone | 3 of 3 | electric piano, lead vocal, arpeggio synths |
+| The piece with one part removed | 3 of 3 | bass, lead vocal, drums |
+| The piece with a part added or swapped | 2 of 2 | a bass added; electric piano swapped for a vibraphone |
+| A new piece | 4 of 4 | two from words, two following a reference clip |
+
+Two of these were predictions made from the first five rows before the requests were sent: the arpeggio alone and the song without its
+drums would be accepted. Both were. A 37th request went through the changed tool afterwards, "Remove the synth bass across the entire song while keeping
+everything else unchanged." on the song, and was accepted ($1.50 in all).
+
+- The seven refusals that were timed took 17 to 21 s; the accepted requests took 17 to 27 s and once 42 s.
+- Lyria returns a text with every piece. For an edit it is the edit restated in the model's own words, whatever was sent: "Isolate the
+  electric bass stem (in the sections where it occurs), removing the boom-bap drum kit and clean electric guitars. Keep the sections
+  without electric bass silent." The piece had an electric piano and no guitar.
+- A stem is rendered anew: the piece minus a stem is not the same audio as the rest. The isolated lead vocal of the 89.9 s song was
+  80.7 s long.
+
+**Inferred, not documented.** The refusals come from a check of the generated audio, not of the words, and drums or bass on their own
+are too close to many existing recordings to pass it. Google does not say what `recitation` measures for music.
+
+Not measured: whether another genre or an unusual kit changes the result for drums; the second way to use a reference clip; edits by
+timestamp or section name, extending and prepending; a clip sent inside the request instead of through the Files API.

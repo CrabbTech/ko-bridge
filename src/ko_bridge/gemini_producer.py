@@ -133,23 +133,28 @@ def _optional_client(api_key: str | None = None):
 
 # --------------------------------------------------------------------------- 1. Lyria 4: Music Requests and the Stem Generator
 
+# The codes Google documents for a blocked Lyria request (music-generation guide, "Safety and responsible use", read 2026-12-25).
+BLOCK_CODES = ("prohibited_content", "recitation", "safety", "blocklist", "content_blocked")
+
+
 def _refusal_code(e: Exception) -> str | None:
-    """The word in a 400 answer's error body that says why Google refused the prompt ("recitation"), or None for any other error."""
+    """The one of BLOCK_CODES in a 400 answer's error body, in lower case, or None for any other error, a 400 with another code included."""
     if (getattr(e, "status_code", None) or getattr(e, "code", None)) != 400:
         return None
     body = getattr(e, "body", None)
     error = body.get("error", body) if isinstance(body, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
-    return code if isinstance(code, str) and code else None
+    return code.lower() if isinstance(code, str) and code.lower() in BLOCK_CODES else None
 
 
 def _refusal_message(code: str, e: Exception, edit: bool = False, reference: bool = False) -> str:
     text = (f"Google refused the prompt (400, code {code!r}: {e.body.get('error', e.body).get('message', 'no message')}). "
             "Refused requests are not billed, according to Google's pricing page.")
     if code == "recitation" and edit:
-        text += (" Most requests for one part of a piece have been refused this way (15 of 20 on 2026-12-24) and no rule was found: other words are a new "
-                 "try (verbatim=True sends yours; naming the instruments to take away was accepted twice and refused once). Requests for the drums of a "
-                 "piece alone have been refused in every wording tried: generate drums on their own, as a new piece.")
+        text += (" Google's filters check the finished audio too, and what they have refused is a result of drums, of bass, or of the two together: "
+                 "drums alone every time (13 edits by 2026-12-25, the example of Google's own prompt guide among them), bass alone 7 times in 9, drums "
+                 "with bass the one time it was asked. Every edit whose result kept chords, a melody or a voice was accepted, 8 times in 8. The same "
+                 "words have been accepted and refused, so one more try is fair. For drums, generate them on their own, as a new piece.")
     elif code == "recitation" and reference:
         text += " A solo drum break in the style of a reference has been refused this way: generate drums on their own, without a reference."
     elif code == "prohibited_content" and reference:

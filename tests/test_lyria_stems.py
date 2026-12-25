@@ -62,12 +62,10 @@ def details(home) -> list[tuple[float, dict]]:
 # ----------------------------------------------------------------------------- what is sent
 
 @pytest.mark.parametrize("edit, brief, prompt", [
-    ("isolate", "the bass guitar.", "Isolate the bass guitar stem: return only the bass guitar of this track, exactly as it is played, on the same timeline, "
-                                    "with everything else removed."),
-    ("remove", " electric piano ", "Remove the electric piano stem: take the electric piano out of this track for its whole length and keep everything else "
-                                   "exactly as it is, on the same timeline."),
-    ("add", "a warm electric bass guitar line that locks to the kick drum.",
-     "Add one stem: a warm electric bass guitar line that locks to the kick drum. Keep everything else exactly as it is, on the same timeline, and add nothing else."),
+    ("isolate", "the bass guitar.", "Isolate only the bass guitar."),
+    ("remove", " electric piano ", "Remove the electric piano across the entire song while keeping everything else unchanged."),
+    ("add", "a warm electric bass guitar line that locks to the kick drum.", "Add a warm electric bass guitar line that locks to the kick drum."),
+    ("swap", "the Rhodes electric piano for a warm vibraphone.", "Swap the Rhodes electric piano for a warm vibraphone."),
 ])
 def test_an_edit_names_the_earlier_piece_and_says_only_what_changes(isolated, edit, brief, prompt):
     fake = Google(gapped())
@@ -95,11 +93,13 @@ def test_a_plain_request_is_as_before(isolated):
     assert not {"edit_of", "reference"} & set(res) and details(isolated) == [(0.10, {"for": "sounds:notes", "interaction_id": "int-123"})]
 
 
-def test_verbatim_sends_the_brief_alone_and_skips_the_drum_check(clip):
+def test_verbatim_sends_the_brief_alone_and_skips_the_checks_of_its_words(clip):
     fake = Google(gapped())
     S.generate_sounds("Give me the drums", "notes", from_piece="int-001", edit="isolate", verbatim=True, client=fake)
     S.generate_sounds("My own words", "notes", like=clip(), verbatim=True, client=fake)
     assert fake.requests[0]["input"] == "Give me the drums" and fake.requests[1]["input"][0]["text"] == "My own words"
+    res = S.generate_sounds("Make the piano a harp", "notes", from_piece="int-001", edit="swap", verbatim=True, client=fake)
+    assert fake.requests[2]["input"] == "Make the piano a harp" and L.Library().get(res["sounds"][0]["id"])["description"] == "Make the piano a harp"
 
 
 def test_the_tempo_of_a_loop_is_the_references_unless_one_is_given(clip):
@@ -124,6 +124,8 @@ def test_an_edit_is_not_held_to_what_a_new_piece_is_asked_for():
     ("isolate", "bass guitar", "bass guitar 1", "bass guitar"),
     ("remove", "the bass guitar", "no bass 1", "what is left of a piece without its bass guitar"),
     ("add", "a soft organ", "soft organ 1", "a piece with a part added: a soft organ"),
+    ("swap", "the piano for a soft organ.", "soft organ 1", "a piece with one part swapped: piano for a soft organ"),
+    ("swap", "piano FOR the harp for two hands", "harp for two 1", "a piece with one part swapped: piano FOR the harp for two hands"),
 ])
 def test_the_cuts_are_filed_as_what_they_are(edit, brief, first, description):
     res = S.generate_sounds(brief, "notes", from_piece="int-001", edit=edit, client=Google(gapped()))
@@ -137,14 +139,15 @@ EDITING = {"from_piece": "int-001", "edit": "isolate"}
 
 @pytest.mark.parametrize("bad, says", [
     ({"edit": "isolate"}, "go together"),
-    ({"from_piece": "int-001"}, "go together"),
-    ({**EDITING, "edit": "mute"}, "edit must be one of isolate, remove, add"),
+    ({"from_piece": "int-001"}, r"\(isolate, remove, add or swap\) go together"),
+    ({**EDITING, "edit": "mute"}, "edit must be one of isolate, remove, add, swap"),
     ({**EDITING, "bpm": 90}, "^bpm cannot be given with edit"),
     ({**EDITING, "bars": 4}, "^bars cannot"),
     ({**EDITING, "key": "E minor", "seconds": 30}, "^key, seconds cannot"),
     ({**EDITING, "vocals": True}, "^vocals cannot"),
     ({**EDITING, "verbatim": True, "bpm": 90}, "^bpm cannot"),
     *[({**EDITING, "brief": brief}, 'kind="hits" or kind="loop"') for brief in ("drums", "the drum stem", "Drum kit", "percussion", "hi-hat", "the snare", "KICK", "snares", "hats", "hihats", "the kicks", "cymbals", "toms")],
+    *[({**EDITING, "edit": "swap", "brief": brief}, 'joined by "for"') for brief in ("electric piano", "piano, forte", "for a vibraphone", "the for a vibraphone", "electric piano for.")],
 ])
 def test_arguments_that_do_not_go_together_cost_nothing(isolated, bad, says):
     fake = Google(gapped())
@@ -209,8 +212,22 @@ def test_a_refused_edit_says_that_drums_are_made_on_their_own(isolated):
     with pytest.raises(GP.LyriaRefused) as e:
         S.generate_sounds("bass guitar", "notes", client=Google(error=BadRequestError()), **EDITING)
     text = str(e.value)
-    assert "drums of a piece alone have been refused" in text and "generate drums on their own" in text and "isolated single hits" not in text and "not billed" in text
+    assert all(words in text for words in ("of the two together", "kept chords, a melody or a voice", "8 times in 8", "generate them on their own", "not billed")) and "isolated single hits" not in text
     assert details(isolated) == [(0.0, {"for": "sounds:notes", "edit_of": "int-001", "refused": "recitation"})] and not L.Library().records
+
+
+@pytest.mark.parametrize("code", ["prohibited_content", "recitation", "safety", "blocklist", "content_blocked", "SAFETY"])
+def test_the_block_codes_google_documents_are_refusals(isolated, code):
+    with pytest.raises(GP.LyriaRefused) as e:
+        S.generate_sounds("a bell", "notes", client=Google(error=BadRequestError(code)))
+    assert e.value.code == code.lower() and details(isolated) == [(0.0, {"for": "sounds:notes", "refused": code.lower()})]
+
+
+def test_a_400_with_another_code_is_a_failure_and_no_refusal(isolated):
+    with pytest.raises(GP.LyriaError, match="Lyria request failed") as e:
+        S.generate_sounds("bass guitar", "notes", client=Google(error=BadRequestError("invalid_argument")), **EDITING)
+    assert not isinstance(e.value, GP.LyriaRefused) and "refused" not in str(e.value)
+    assert details(isolated) == [(0.0, {"for": "sounds:notes", "edit_of": "int-001", "failed": "BadRequestError"})] and not L.Library().records
 
 
 def test_a_refused_reference_says_what_the_clip_must_be(isolated, clip):
@@ -297,6 +314,7 @@ def test_the_tool_refuses_a_like_without_a_file_to_send(monkeypatch):
 
 
 def test_the_guide_covers_stems_and_references():
-    assert all(word in S.GUIDE for word in ("from_piece", "interaction_id", "55 days", "Documented", "Measured once", "2026-12-24", "Drums alone do not work", "refuses most stem requests", "like=",
+    assert all(word in S.GUIDE for word in ("from_piece", "interaction_id", "55 days", "Documented", "Measured by 2026-12-25", "2026-12-24", "Drums alone were refused every time",
+                                            "8 of 8", "drumless version", "not built here", "like=",
                                             "3 to 307 seconds", "instrumental", "mono_loss_db", "one more request at the same price"))
     assert all(f'edit="{edit}"' in S.GUIDE for edit in S.EDIT_PROMPTS)
