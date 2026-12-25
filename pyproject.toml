@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Lyria 3.5 and Gemini 3.1 Pro (imported lazily): uv sync --extra gemini. GEMINI_API_KEY lives in ~/Music/ko-bridge/secrets.env.
+# Lyria 4, Gemini 3.1 Pro and Gemini Embedding 2 (imported lazily): uv sync --extra gemini. GEMINI_API_KEY lives in ~/Music/ko-bridge/secrets.env.
 gemini = [
     "google-genai>=2.31",
 ]

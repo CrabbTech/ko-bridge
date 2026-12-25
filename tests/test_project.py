@@ -31,7 +31,7 @@ def test_write_pattern_and_restore(scratch, before):
     try:
         r = srv.write_pattern(scratch, pattern, bpm=110, wait=True)
         assert r["identical"] is True and r["project"] == scratch
-        old, after = describe(before), srv.describe_project(scratch)
+        old, after = describe(before), srv.describe_project(scratch, patterns=["C02"])
         assert after["bpm"] == 110.0 and after["scenes"][0]["patterns"]["C"] == 2 and "C02" in [p["pattern"] for p in r["changes"].get("patterns", [])]
         if old.get("scenes"):
             assert after["scenes"][1:] == old["scenes"][1:] and (after["song"], after["scene_cursor"]) == (old["song"], old["scene_cursor"])

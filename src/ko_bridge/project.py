@@ -246,8 +246,25 @@ def decode_pattern(payload: bytes) -> dict[str, Any]:
     return {"bars": bars, "records": count, "events": events, "lanes": lanes}
 
 
+def _fader_bases(settings: bytes) -> dict[str, dict[str, float]]:
+    """The fader base values that were set, by group and parameter: 4 x 12 floats from byte 24; -1 is one nobody has touched."""
+    values = struct.unpack_from("<48f", settings, 24)
+    rows = {g: {p: round(v, 3) for p, v in zip(FADER_PARAMETERS, values[i * 12: (i + 1) * 12]) if 0.0 <= v <= 1.0} for i, g in enumerate("ABCD")}
+    return {g: row for g, row in rows.items() if row}
+
+
+def _sidechain(fx: bytes) -> dict[str, Any]:
+    """The sidechain of an fx_settings member: which pads duck which groups. One word per group from byte 152: a bit for each source
+    pad (bit 0 is p01), and the highest bit when the group is ducked."""
+    words = dict(zip("ABCD", struct.unpack_from("<4H", fx, 152)))
+    length, shape = struct.unpack_from("<2f", fx, 144)
+    return {"sources": [f"{g}:{label}" for g, w in words.items() for label in PAD_LABELS if w >> (pad_member_number(label) - 1) & 1],
+            "destinations": [g for g, w in words.items() if w & 0x8000], "length": round(length, 3), "shape": round(shape, 3)}
+
+
 def describe(tar: bytes) -> dict[str, Any]:
-    """A readable view of a project archive: assigned pads by label, decoded patterns, scene 1, cursor, BPM, FX."""
+    """Everything the bridge can read in a project archive: assigned pads by label, decoded patterns, scenes, song, cursor, BPM,
+    fader assignment and base values, the effect, the output compressor and the sidechain."""
     members = list(iter_members(tar))
     files = member_payloads(tar)
     pads = {}
@@ -267,12 +284,18 @@ def describe(tar: bytes) -> dict[str, Any]:
         st = files["settings"]
         out["bpm"] = round(struct.unpack_from("<f", st, 4)[0], 2)
         out["fader_assignment"] = {g: FADER_PARAMETERS[st[216 + i]] if st[216 + i] < 12 else st[216 + i] for i, g in enumerate("ABCD")}
+        out["fader_bases"] = _fader_bases(st)
     if "fx_settings" in files and len(files["fx_settings"]) >= 12:
         fx = files["fx_settings"]
         out["fx"] = {"type": FX_TYPES[fx[4]] if fx[4] < 7 else fx[4]}
         if 1 <= fx[4] <= 6 and len(fx) >= 100:
             out["fx"]["x"] = round(struct.unpack_from("<f", fx, 12 + (fx[4] - 1) * 4)[0], 3)
             out["fx"]["y"] = round(struct.unpack_from("<f", fx, 76 + (fx[4] - 1) * 4)[0], 3)
+        if len(fx) >= 144:
+            drive, speed = struct.unpack_from("<2f", fx, 136)
+            out["output_compressor"] = {"drive": round(drive, 3), "speed": round(speed, 3)}
+        if len(fx) >= 160:
+            out["sidechain"] = _sidechain(fx)
     if "scenes" in files and len(files["scenes"]) == 712:
         sc = files["scenes"]
         cursor = sc[7 + 99 * 6 + 3]
@@ -284,6 +307,43 @@ def describe(tar: bytes) -> dict[str, Any]:
         out["scenes"] = scenes
         out["scene_cursor"] = cursor
         out["song"] = list(sc[7 + 99 * 6 + 12: 7 + 99 * 6 + 12 + sc[7 + 99 * 6 + 11]])
+    return out
+
+
+DETAIL_RECORDS = 1200          # events and lane points one answer may carry: about 130,000 characters
+
+
+def _pad_summary(pad: dict[str, Any], sound: dict[str, Any]) -> dict[str, Any]:
+    """A pad's slot, the sound's name when it is known, and what differs from the defaults of PadSpec. The trim is left out when
+    it is the whole sample, which takes the sample's length to know."""
+    out = {"slot": pad["slot"], **({"name": sound["name"]} if sound.get("name") else {})}
+    if pad["trim_start"] or pad["trim_end"] != sound.get("frames"):
+        out.update(trim_start=pad["trim_start"], trim_end=pad["trim_end"])
+    fields = ("sample_bpm", "amplitude", "pitch", "pan", "attack", "release", "time_mode", "choke", "play_mode", "midi_channel")
+    out.update({k: pad[k] for k in fields if pad[k] != PadSpec.model_fields[k].default})
+    if pad["root_note"] != pad["note"]:
+        out["root_note"] = pad["root_note"]
+    return out
+
+
+def summary(desc: dict[str, Any], sounds: dict[int, dict[str, Any]], patterns: list[str] | None = None, pads: str | None = None) -> dict[str, Any]:
+    """A describe() view small enough to read: pads by _pad_summary, patterns as their number of events and of points per lane. The
+    patterns named and the pads of group `pads` come whole. `sounds` has the name and frames of the sound slots that are known."""
+    wanted = [str(p).strip().upper() for p in patterns or []]
+    unknown = [p for p in wanted if p not in desc["patterns"]]
+    if unknown:
+        raise ValueError(f"the project has no pattern {', '.join(unknown)}; it has {', '.join(sorted(desc['patterns'])) or 'none'}")
+    records = sum(desc["patterns"][p]["records"] for p in set(wanted))
+    if records > DETAIL_RECORDS:
+        raise ValueError(f"these patterns hold {records} events and lane points, and one answer carries {DETAIL_RECORDS}: ask for fewer patterns at a time")
+    out = {k: v for k, v in desc.items() if k not in ("pads", "patterns", "members", "has_settings", "has_fx_settings")}
+    out["pads"] = {}
+    for key, pad in desc["pads"].items():
+        sound = sounds.get(pad["slot"], {})
+        out["pads"][key] = {"name": sound.get("name"), **pad} if key[0] == pads else _pad_summary(pad, sound)
+    out["patterns"] = {pid: p if pid in wanted else {"bars": p["bars"], "events": len(p["events"]),
+                                                     **({"lanes": {name: len(points) for name, points in p["lanes"].items()}} if p["lanes"] else {})}
+                       for pid, p in sorted(desc["patterns"].items())}
     return out
 
 
@@ -382,12 +442,9 @@ def changes(base: bytes, new: bytes) -> dict[str, Any]:
     differs("scene_cursor", before.get("scene_cursor"), after.get("scene_cursor"))
     differs("bpm", before.get("bpm"), after.get("bpm"))
     differs("fader_assignment", before.get("fader_assignment"), after.get("fader_assignment"))
-    differs("fx", before.get("fx"), after.get("fx"))
-    a, b = member_payloads(base), member_payloads(new)
-    if "fx" not in out and a.get("fx_settings") != b.get("fx_settings"):
-        out["fx"] = "sidechain, output compressor or the knobs of an effect that is off"      # nothing describe() shows
-    if "settings" in a and "fader_assignment" not in out and a["settings"][8:] != b["settings"][8:]:
-        out["fader_bases"] = "changed"
+    differs("fader_bases", before.get("fader_bases") or {}, after.get("fader_bases") or {})
+    for key in ("fx", "output_compressor", "sidechain"):
+        differs(key, before.get(key), after.get(key))
     note = time_signature_note(after, changed + added)
     if note:
         out["time_signature"] = note

@@ -157,8 +157,9 @@ def test_the_account_reports_what_happened_and_not_what_was_asked(song):
     once = _compiled(spec, song)[0]
     assert _compiled(spec, once)[1] == {"scenes": {"before": 3, "after": 3}}, "the same write again changes nothing"
     assert _compiled({"pads": [{"group": "A", "pad": "1", "slot": 0}]}, once)[1]["pads_cleared"] == ["A:1"]
-    assert "sidechain" in _compiled({"fx": {"type": "off", "sidechain_destinations": ["B"]}}, once)[1]["fx"], "also what describe() does not show"
-    assert _compiled({"fader_bases": [{"group": "A", "parameter": "level", "value": 0.2}]}, once)[1].keys() & {"fader_bases", "fader_assignment"}
+    account = _compiled({"fx": {"type": "off", "sidechain_destinations": ["B"], "output_compressor_drive": 0.2}}, once)[1]
+    assert account["sidechain"]["after"]["destinations"] == ["B"] and account["output_compressor"]["after"]["drive"] == 0.2 and "fx" not in account
+    assert _compiled({"fader_bases": [{"group": "A", "parameter": "level", "value": 0.2}]}, once)[1]["fader_bases"] == {"before": {}, "after": {"A": {"level": 0.2}}}
 
 
 def test_the_results_stay_short(virtual_device):

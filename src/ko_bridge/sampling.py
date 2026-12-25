@@ -56,7 +56,7 @@ GUIDE = f"""Sampling with words: any sound you can describe, made, cut and filed
 What it is for. The K.O. II is a sampler, so its instruments are whatever is sampled into it. generate_sounds takes a
 description ("a felt piano chord, close and dusty", "a low male voice humming one note"), has Google's Lyria 4 make a
 piece of it, cuts separate sounds out of the piece, measures them and files them in the library. Use it when the library
-has nothing that fits: search_sounds first, it is free. Nothing reaches the device until you load it.
+has nothing that fits: search_sounds by words first, it is free. Nothing reaches the device until you load it.
 
 The five kinds, and when to use each:
 - notes: single sustained sounds one after another: a chord stab, a sung note, a bell. For a pad you will play as a melody.
@@ -73,8 +73,9 @@ From an idea to a pad:
 3. It runs as a job of about 30 s: job_status(job_id) until it is done.
 4. Read `measured` and `asked_vs_measured`, then the `sounds`: length, pitch, where each one starts in the piece, its level
    when the levels differ, and `room_s`, the seconds until the next onset: a sound as long as its room was cut off by it.
-5. describe_library_sound(id) for the measurements of one cut, find_similar_sounds(id) for its neighbours. forget_sound(id)
-   drops a bad cut; extract_sounds(piece path, mode=...) cuts the same piece another way without paying again.
+5. describe_library_sound(id) for the measurements of one cut, find_similar_sounds(id) for its neighbours (a fraction of a
+   cent while the cut has no vector). forget_sound(id) drops a bad cut; extract_sounds(piece path, mode=...) cuts the same
+   piece another way without paying again.
 6. load_sound(id) puts one in a free slot of the device; assign_pads(project, pads) places that slot on a pad.
 7. play_notes to hear it on the instrument; write_pattern to use it. For a loop: chop_sample(wav_path=<a path in loops>).
 

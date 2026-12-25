@@ -87,6 +87,25 @@ def test_pages_with_all_the_words_come_when_nothing_has_the_phrase(manual):
         srv.search_manual(" -> ")
 
 
+def test_the_contents_page_comes_last(manual):
+    """It names what every section is about, so it has every phrase; a passage of a section says more."""
+    text = MANUAL.replace("a guide to its lid", "a guide to its lid\n3 | paint, page 40\n6 | oil the hinge, page 41")
+    text += "".join(f"\n===== PAGE {n} more-{n} =====\n--- {n}.1-more ---\npaint number {n}\n" for n in range(6, 10))
+    manual.write_text(text, encoding="utf-8")
+    shown, _, also = srv.search_manual("paint").partition("also in: ")
+    assert len(places(shown)) == 6 and "1 index · top" not in places(shown) and "1 index · top" in places(also)
+    assert [p.split()[0] for p in places(srv.search_manual("hinge"))] == ["2", "4", "5", "1"]
+    assert [p.split()[0] for p in places(srv.search_manual("winter hinge"))] == ["4"], "no page but one has both"
+    out = srv.search_manual("hinge, page 41")
+    assert places(out) == ["1 index · top"], "it is still found when nothing else is"
+
+
+def test_a_phrase_only_the_contents_page_has_gives_way_to_the_pages_with_its_words(manual):
+    manual.write_text(MANUAL.replace("a guide to its lid", "a guide to its lid\n2 | hinge oil, page 9"), encoding="utf-8")
+    out = srv.search_manual("hinge oil")
+    assert out.startswith("only the contents page has 'hinge oil' as a phrase") and [p.split()[0] for p in places(out)] == ["2", "4", "1"]
+
+
 def test_a_section_is_read_by_anchor_number_page_or_slug(manual):
     hinge = srv.get_guide("manual", "2.1.1-hinge")
     assert hinge == "[page 2 lids · 2.1.1-hinge]\nthe hinge needs oil\ntwice a year."

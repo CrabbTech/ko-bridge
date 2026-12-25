@@ -91,6 +91,24 @@ def test_a_scene_is_played_and_the_archive_put_back(virtual_device, play):
     assert len(srv.list_checkpoints(1, kind=None)) == 2, "without a scene nothing is written"
 
 
+@pytest.mark.parametrize("plays, graded, unsure", [(None, 2, True), ("cursor", 2, False), ("first", 1, False)])
+def test_without_a_scene_the_result_says_which_one_was_graded(virtual_device, play, monkeypatch, plays, graded, unsure):
+    """The cursor is on scene 2; what START plays is one constant."""
+    monkeypatch.setattr(srv, "START_PLAYS", plays)
+    seen = []
+    monkeypatch.setattr(srv.PJ, "expected_events", lambda desc, *_a: seen.append(desc["scene_cursor"]) or [])
+    r = srv.play_pattern(bars=1, wait=True)
+    assert r["graded_scene"] == graded == seen[0] and ("scene=1 is the way to be sure" in r.get("graded_scene_note", "")) is unsure
+    r = srv.play_pattern(bars=1, scene=1, wait=True)
+    assert r["scene"] == 1 and "graded_scene_note" not in r
+
+
+def test_results_of_playing_carry_no_lists_of_events(virtual_device, play):
+    r = srv.play_pattern(bars=1, scene=3, wait=True)
+    assert r["take"]["left_out"]["expected"] == 4 and "grade" not in r["take"] and not {"events", "all_onsets_s"} & set(r["grade"])
+    assert len(srv.get_take(r["take"]["take_id"], detail=True)["grade"]["events"]) == 4
+
+
 @pytest.mark.parametrize("error", [RuntimeError("the MIDI clock failed after 3 of 96 clocks"), OSError("no such port")])
 def test_a_play_that_raises_puts_the_archive_back(virtual_device, play, error):
     original = virtual_device.projects[1]

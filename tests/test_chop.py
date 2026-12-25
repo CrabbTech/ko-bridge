@@ -88,7 +88,7 @@ def test_chop_pads_share_one_slot_and_trims_stay_inside_the_sample(chopped, scra
     assert pads[-1]["time_mode"] == "reverse" and all(p["time_mode"] == "off" for p in pads[:-1])
     # the device kept every pad as written: an over-long trim would have been reset to the whole sample and the readback would differ
     assert res["project_write"]["identical"] is True, res["project_write"]
-    desc = srv.describe_project(scratch)
+    desc = srv.describe_project(scratch, pads=GROUP)
     for p in pads:
         dev = desc["pads"][f"{GROUP}:{p['pad']}"]
         assert (dev["slot"], dev["trim_start"], dev["trim_end"], dev["time_mode"], dev["choke"]) == \
@@ -149,7 +149,7 @@ def test_clocked_chops_grade_on_the_high_band(chopped):
     r = srv.play_pattern(bpm=BPM, bars=BARS, record=True, name="test-chop-pattern", wait=True)
     assert r["midi_note_ons"] >= 8, "no notes came back: set MIDI clock to receive (SHIFT+ERASE, 1 0 1, MAIN) and retry"
     assert "warning" not in r and "warning" not in r["take"], (r.get("warning"), r["take"].get("warning"))
-    grade = r["grade"]
+    grade = srv.get_take(r["take"]["take_id"], detail=True)["grade"]
     assert grade["expected"] == 8, grade
     high = [e for e in grade["events"] if e["band"] == "high"]
     low = [e for e in grade["events"] if e["band"] == "low"]

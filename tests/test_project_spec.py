@@ -136,3 +136,20 @@ def test_sidechain_routing_is_written_whole_or_not_at_all():
     assert words(_write({"fx": {"type": "reverb"}}, routed)) == words(routed), "an fx change without routing keeps the slot's"
     assert words(_write({"fx": {"type": "delay", "sidechain_destinations": ["D"]}}, routed)) == (0, 0, 0, 0x8000), "groups left out are cleared"
     assert words(_write({"fx": {"clear_sidechain": True}}, routed)) == (0, 0, 0, 0)
+
+
+def test_what_a_spec_sets_in_the_settings_is_read_back():
+    base = make_project(scenes=1)
+    assert PJ.describe(base)["fader_bases"] == {} and PJ.describe(base)["sidechain"] == {"sources": [], "destinations": [], "length": 0.0, "shape": 0.0}
+    every = [{"group": g, "parameter": p, "value": round((12 * i + j) / 50, 3)} for i, g in enumerate("ABCD") for j, p in enumerate(PJ.FADER_PARAMETERS)]
+    d = PJ.describe(_write({"fader_bases": every}, base))
+    assert [{"group": g, "parameter": p, "value": v} for g, row in d["fader_bases"].items() for p, v in row.items()] == every
+    assert d["fader_assignment"] == dict.fromkeys("ABCD", "modulation"), "the last one written"
+    settings = member_payloads(_write({"fader_bases": [{"group": "B", "parameter": "lowpass", "value": 0.25}]}, base))["settings"]
+    assert struct.unpack_from("<f", settings, 24 + 48 + 12)[0] == 0.25 and settings[217] == 3
+    for source in [(g, label) for g in "ABCD" for label in OFFSET]:
+        fx = {"type": "reverb", "x": 0.4, "y": 0.5, "output_compressor_drive": 0.22, "output_compressor_speed": 0.75, "sidechain_length": 0.38, "sidechain_shape": 0.55,
+              "sidechain_sources": [{"group": source[0], "pad": source[1]}], "sidechain_destinations": ["B", "D"]}
+        d = PJ.describe(_write({"fx": fx}, base))
+        assert d["sidechain"] == {"sources": [":".join(source)], "destinations": ["B", "D"], "length": 0.38, "shape": 0.55}
+        assert d["fx"] == {"type": "reverb", "x": 0.4, "y": 0.5} and d["output_compressor"] == {"drive": 0.22, "speed": 0.75}

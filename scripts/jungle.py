@@ -115,7 +115,7 @@ def main() -> int:
     print("pattern records:", records)
     w = srv.write_project(args.project, s, wait=True)
     print(json.dumps({k: w[k] for k in ("project", "bytes", "write_seconds", "identical", "readback_seconds", "reload_seconds", "checkpoint")}, indent=1))
-    after = w["project_after"]
+    after = srv.describe_project(args.project)
     print("pads:", {k: v["slot"] for k, v in after["pads"].items()}, "| scene", after["scenes"][0]["patterns"], "| bpm", after["bpm"], "| fx", after.get("fx"))
     if args.no_play:
         return 0

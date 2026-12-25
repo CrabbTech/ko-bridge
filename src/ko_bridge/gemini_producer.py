@@ -5,7 +5,7 @@
   `sampling.generate_sounds` cuts library sounds from it. Nothing stands in for it: without a key, without the `gemini`
   extra, or on a failed request it raises, because the library rule is real samples only (no synthesized audio, ever).
 - `critique_take_with_gemini`: the recorded take WAV plus a 4-band DSP report sent to `gemini-3.1-pro-preview` for a
-  structured critique; without a key a DSP-only reading comes back, labelled (`model` = "dsp-spectral-critic").
+  structured critique; without a key the measurements come back alone, labelled (`model` = "dsp-spectral-critic").
 
 GEMINI_API_KEY comes from the environment: `config.load_secrets` fills it from ~/Music/ko-bridge/secrets.env at server
 start, and `_api_key` calls it again so scripts and tests find the key too. A failed cloud
@@ -37,8 +37,8 @@ LYRIA_API_VERSION = "v1beta"
 # US dollars per request, from Google's Lyria 4 model page as read on 2026-12-24, which also says refused requests are not billed.
 LYRIA_PRICE_USD = 0.10
 DSP_CRITIC = "dsp-spectral-critic"
-NO_KEY_NOTE = "no model used: GEMINI_API_KEY is not set (config.load_secrets reads ~/Music/ko-bridge/secrets.env), so this is the deterministic path"
-NO_MODEL_REQUESTED_NOTE = "no model used: the deterministic path was requested (use_gemini=False)"
+NO_KEY_NOTE = "no model listened: GEMINI_API_KEY is not set (the human puts it in secrets.env in the bridge's home), so these are the measurements alone"
+NO_MODEL_REQUESTED_NOTE = "no model listened, as asked (use_gemini=False): these are the measurements alone"
 
 
 def no_model_note(use_gemini: bool = True) -> str:
@@ -288,7 +288,7 @@ def critique_take_with_gemini(
 ) -> dict[str, Any]:
     """Critique a recorded EP-133 take: a 4-band DSP report, plus `gemini-3.1-pro-preview` listening to the WAV when a
     key is configured and `use_gemini` is set (the recording leaves the machine; a failed request raises). Without a key
-    the DSP-only reading comes back with model DSP_CRITIC and a note that no model was used."""
+    the report comes back alone, with model DSP_CRITIC and a note that no model listened."""
     path = os.path.expanduser(wav_path)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"no such take WAV: {path}")
@@ -328,42 +328,4 @@ def critique_take_with_gemini(
         critique = GeminiAudioCritique.model_validate_json(resp.text)
         return {"model": GEMINI_PRO_MODEL, "dsp": dsp_summary, "critique": critique.model_dump()}
 
-    # DSP-only reading: deterministic, and labelled as such
-    bands = spectral.get("bands_dbfs", {})
-    warnings = spectral.get("warnings", [])
-    adjustments: list[PadDeltaRecommendation] = []
-    fader_recs: list[str] = []
-
-    if any("muddy low-mids" in w for w in warnings):
-        adjustments.append(PadDeltaRecommendation(group="C", pad="1", amplitude_delta=-12, reason="Reduce low-mid chop buildup (80-250 Hz)"))
-        fader_recs.append("Set Group C fader parameter to 'highpass' at base 0.22 to clear space for Group B sub-bass")
-    if any("thin sub-bass" in w for w in warnings):
-        adjustments.append(PadDeltaRecommendation(group="B", pad=".", amplitude_delta=14, reason="Boost 808/sub foundation in 20-80 Hz band"))
-    if any("dull top-end" in w for w in warnings):
-        adjustments.append(PadDeltaRecommendation(group="A", pad="1", amplitude_delta=10, reason="Bring up closed hi-hat air above 4 kHz"))
-        fader_recs.append("Open Group C lowpass fader base from 0.75 to 0.88")
-    if any("clipping" in w for w in warnings):
-        fader_recs.append("Lower Group A and B fader base levels by 0.12 and reduce master compressor drive to 0.25")
-
-    jitter_std = ((grade_report or {}).get("offset_stats_ms") or {}).get("std_ms", 4.0)
-    tightness = max(40, min(99, int(round(100.0 - float(jitter_std) * 2.5))))
-    overall = max(50, min(98, tightness - 6 * len(warnings)))
-
-    fallback = GeminiAudioCritique(
-        overall_score=overall,
-        timing_tightness_score=tightness,
-        groove_assessment=(
-            f"Onset timing std is {jitter_std} ms across dual-band (low + high) transient detection. "
-            "Clock-aligned 4-tick micro-timing keeps chord and chop attacks free of follower interpolation flam."
-        ),
-        spectral_balance_assessment=(
-            f"RMS {spectral.get('rms_dbfs')} dBFS, Peak {spectral.get('peak_dbfs')} dBFS, Crest {spectral.get('crest_factor_db')} dB, "
-            f"Bands: {bands}. Warnings: {warnings or 'None — balanced spectral profile.'}"
-        ),
-        swing_recommendation=0.58,
-        snare_pocket_ticks=4,
-        pad_adjustments=adjustments,
-        fader_recommendations=fader_recs or ["Sidechain Group B & C from Group A pad '.' at length=0.38, shape=0.55"],
-        next_scene_variation_idea="Add a 1/32nd DJ Screw double-up stutter on Group C pad '3' at step 24 and trigger reversed pad 'enter' on step 60.",
-    )
-    return {"model": DSP_CRITIC, "note": no_model_note(use_gemini), "dsp": dsp_summary, "critique": fallback.model_dump()}
+    return {"model": DSP_CRITIC, "note": no_model_note(use_gemini), "dsp": dsp_summary}

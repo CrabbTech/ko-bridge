@@ -80,8 +80,12 @@ def test_without_a_key_lyria_raises_and_the_critique_says_no_model(no_key, tmp_p
     take = tmp_path / "take.wav"
     take.write_bytes(wav)
     crit = GP.critique_take_with_gemini(str(take))
-    assert crit["model"] == GP.DSP_CRITIC and crit["note"] == GP.NO_KEY_NOTE and 1 <= crit["critique"]["overall_score"] <= 100
-    assert GP.critique_take_with_gemini(str(take), use_gemini=False)["note"] == GP.NO_MODEL_REQUESTED_NOTE
+    assert crit["model"] == GP.DSP_CRITIC and crit["note"] == GP.NO_KEY_NOTE
+    asked = GP.critique_take_with_gemini(str(take), use_gemini=False, grade_report={"expected": 4, "matched": 4})
+    assert asked["note"] == GP.NO_MODEL_REQUESTED_NOTE and asked["dsp"]["onset_grade"] == {"expected": 4, "matched": 4}
+    for result in (crit, asked):
+        assert set(result) == {"model", "note", "dsp"} and {"bands_dbfs", "warnings"} <= set(result["dsp"]["spectral_mix"]), "measurements and warnings"
+        assert not set(GP.GeminiAudioCritique.model_fields) & set(json.dumps(result).replace('"', " ").split()), "and no advice"
     assert GP.no_model_note(False) == GP.NO_MODEL_REQUESTED_NOTE
 
 
@@ -100,13 +104,10 @@ def test_the_critique_schema_is_accepted_by_the_sdk():
     assert "exclusiveMaximum" not in json.dumps(GP.GeminiAudioCritique.model_json_schema())
 
 
-def test_lyria_tool_reports_the_missing_key_over_mcp(no_key):
+def test_generate_sounds_reports_the_missing_key_over_mcp(no_key):
     async def go():
         async with Client(srv._server) as c:
-            tools = {t.name: t for t in (await c.list_tools()).tools}
-            assert tools["generate_lyria_chop_group"].annotations.read_only_hint is False
-            assert "use_gemini" in tools["critique_take"].input_schema["properties"]
-            r = await c.call_tool("generate_lyria_chop_group", {"prompt": "soul loop", "bpm": 90, "bars": 2, "upload": False})
+            r = await c.call_tool("generate_sounds", {"brief": "a soul loop", "kind": "loop", "bpm": 90, "bars": 2, "wait": True})
             assert r.is_error and "GEMINI_API_KEY" in r.content[0].text and "synth" not in r.content[0].text.lower()
     anyio.run(go)
 

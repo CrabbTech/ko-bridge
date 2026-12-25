@@ -381,7 +381,7 @@ def stage_song(project: int, chop_json: str | None) -> None:
     print("chop slot", data["slot"], "| records per pattern:", {p.id: len(p.events) + sum(len(l.points) for l in p.lanes) for p in s.patterns})
     w = srv.write_project(project, s, wait=True)
     print("write:", {k: w[k] for k in ("bytes", "write_seconds", "identical", "checkpoint")})
-    after = w["project_after"]
+    after = srv.describe_project(project, pads="C")
     print("scenes:", [(sc["scene"], sc["patterns"]) for sc in after["scenes"]], "| song", after["song"], "| bpm", after["bpm"])
     cpads = {k: (v["slot"], v["trim_start"], v["trim_end"], v["time_mode"], v["choke"]) for k, v in after["pads"].items() if k.startswith("C:")}
     print("chop pads:", cpads)

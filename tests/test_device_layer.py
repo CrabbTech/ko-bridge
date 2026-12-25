@@ -188,7 +188,7 @@ def test_a_replacement_that_fails_says_where_the_old_sound_is(virtual_device, wa
 
 
 def test_a_library_sound_on_the_device_keeps_what_is_known_about_it(virtual_device, wav):
-    rid = srv.import_sounds([wav], tags=["Dusty"], origin="a tape")[0]["id"]
+    rid = srv.import_sounds([wav], tags=["Dusty"], origin="a tape")["sounds"][0]["id"]
     lib = L.Library()
     lib.records[rid].update(description="a hiss from a tape", category="texture", label_source="brief")
     lib.save()

@@ -11,7 +11,7 @@ pytestmark = pytest.mark.device
 
 
 def test_list_and_describe_sounds():
-    lib = srv.list_sounds(refresh=True)
+    lib = srv.list_sounds(refresh=True, limit=999)
     assert lib["occupied"] >= 600 and lib["total_mb"] > 50
     slots = {s["slot"] for s in lib["sounds"]}
     assert 1 in slots and 600 in slots, "slot 600 holds the spike's test sample"

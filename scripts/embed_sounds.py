@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Embed every library sound, Lyria piece and rendered take with Gemini Embedding 2 into
+"""Embed every library sound with Gemini Embedding 2 into
 ~/Music/ko-bridge/library/embeddings.npz (paid: $0.00016 per second of audio sent, about 25 tokens a second).
 
     uv run python scripts/embed_sounds.py --dry-run           # what would be sent and what it costs; no request is made
-    uv run python scripts/embed_sounds.py                     # embed what is new or changed; asks before spending unless --yes
+    uv run python scripts/embed_sounds.py                     # embed what is new or changed; asks before spending
+    uv run python scripts/embed_sounds.py --yes               # does not ask; without a terminal nothing is sent unless this is given
     uv run python scripts/embed_sounds.py --limit 20          # a first trial on twenty files
     uv run python scripts/embed_sounds.py --status            # the store and its freshness; no request
 
 The corpus is the sample library's records (the newest backup's PCM, cached device reads, imports and extracted sounds)
 and nothing else: takes and other recordings are never indexed. Incremental: a content hash per file skips what is
 unchanged, identical content under two paths is sent once, audio over 180 s is cut into equal windows, and the store is
-saved after every file; records that left the library leave the store. GEMINI_API_KEY comes from the secrets file through
+saved after every request; records that left the library leave the store. GEMINI_API_KEY comes from the secrets file through
 config.load_secrets and is never printed; request errors are scrubbed of it.
 """
 from __future__ import annotations
@@ -54,10 +55,13 @@ def main() -> int:
     if not p["todo"] and not p["gone"]:
         print("nothing to do: the store is complete and current", file=sys.stderr)
         return 0
+    if p["todo"] and not a.yes and not sys.stdin.isatty():
+        print(f"nothing sent: this would cost about ${p['cost']['usd_estimate']}, and there is no terminal to ask at; pass --yes to spend it", file=sys.stderr)
+        return 1
     if p["todo"] and not GP._api_key():
         print("no GEMINI_API_KEY: put it in ~/Music/ko-bridge/secrets.env (never in the repository) and run again", file=sys.stderr)
         return 2
-    if p["todo"] and not a.yes and sys.stdin.isatty():
+    if p["todo"] and not a.yes:
         answer = input(f"send {p['to_send']} files ({p['cost']['audio_seconds']} s of audio, about ${p['cost']['usd_estimate']}) to {EMB.MODEL}? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             print("nothing sent", file=sys.stderr)

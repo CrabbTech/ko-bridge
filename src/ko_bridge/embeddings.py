@@ -327,8 +327,8 @@ def staleness(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
     if not store.exists:
         out["note"] = f"no vector index at {store.path}"
     if stale:
-        out["action"] = (f"ask Tyler to run `{SCRIPT}` (it embeds only what is new or changed; the whole corpus is under a dollar)"
-                         if store.exists else f"ask Tyler to run `{SCRIPT}` (a one-off, under a dollar for the whole corpus; --dry-run shows the cost)")
+        out["action"] = (f"ask the human to run `{SCRIPT}` (it embeds only what is new or changed; the whole corpus is under a dollar)"
+                         if store.exists else f"ask the human to run `{SCRIPT}` (a one-off, under a dollar for the whole corpus; --dry-run shows the cost)")
     return out
 
 

@@ -302,7 +302,7 @@ def main() -> int:
         return 0
     w = srv.write_project(args.project, s, wait=True)
     print(json.dumps({k: w[k] for k in ("project", "bytes", "write_seconds", "identical", "reload_seconds")}, indent=1))
-    after = w["project_after"]
+    after = srv.describe_project(args.project)
     print("scenes:", [(sc["scene"], sc["patterns"]) for sc in after["scenes"]], "| song", after["song"], "| cursor", after["scene_cursor"], "| bpm", after["bpm"])
     return 0
 

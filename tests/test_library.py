@@ -69,7 +69,7 @@ def _hit(folder) -> str:
 
 
 def test_import_then_load_and_delete(virtual_device, isolated, tmp_path):
-    rows = srv.import_sounds([_hit(tmp_path)], tags=["test"], origin="synthesised in tests", license_note="none needed")
+    rows = srv.import_sounds([_hit(tmp_path)], tags=["test"], origin="synthesised in tests", license_note="none needed")["sounds"]
     assert rows[0]["slot"] is None and rows[0]["tags"] == ["test"]
     rid = rows[0]["id"]
     assert srv.search_sounds(labels=["test"], on_device=False)["sounds"][0]["id"] == rid
@@ -111,7 +111,7 @@ def test_the_connected_devices_library():
 
 @pytest.mark.device
 def test_load_and_delete_on_the_connected_device(tmp_path):
-    rid = srv.import_sounds([_hit(tmp_path)], tags=["test"], origin="synthesised in tests", license_note="none needed")[0]["id"]
+    rid = srv.import_sounds([_hit(tmp_path)], tags=["test"], origin="synthesised in tests", license_note="none needed")["sounds"][0]["id"]
     try:
         r = srv.load_sound(rid, wait=True)
         try:

@@ -9,9 +9,11 @@ from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import config as C
-from ko_bridge import knowledge, server as srv
+from ko_bridge import gemini_producer as GP
+from ko_bridge import knowledge, sampling, server as srv
 from ko_bridge import project as PJ
 
+from .test_sampling_offline import FakeClient, gapped
 from .virtual_ep133 import EMPTY_PROJECT, make_project
 
 
@@ -19,22 +21,23 @@ def _data(result):
     return result.structured_content if result.structured_content is not None else json.loads(result.content[0].text)
 
 
-# Every tool, by what it does to the device or the library. "reads": nothing, and it must say read-only. "adds": it writes
-# but replaces nothing that was there. "sets": it writes one state, twice is the same as once. "replaces": it overwrites or
-# deletes. "unsettled": it writes, but its destructive hint is not asserted here (see the list below).
+# Every tool, by what it does to the device and the library, and what a client is told: (read-only, destructive, idempotent).
+KINDS = {"reads": (True, None, None), "adds": (False, False, None), "sets": (False, False, True), "replaces": (False, True, None)}
 TOOLS = {
+    # nothing but the bridge's own caches is written
     "reads": {"get_status", "get_guide", "human_steps", "list_sounds", "describe_sound", "describe_project", "list_checkpoints", "list_takes",
               "get_take", "measure_take", "library_status", "search_sounds", "find_similar_sounds", "vibe_distance", "list_labels",
               "search_manual", "describe_library_sound", "critique_take", "job_status", "list_jobs"},
-    "adds": {"upload_sounds", "load_sound", "backup_device", "import_sounds", "extract_sounds", "audition_sound", "play_notes", "record_audio", "cancel_job"},
+    # it writes, and nothing that was there is gone afterwards; play_pattern and render_song put back what they change for the play
+    "adds": {"upload_sounds", "backup_device", "import_sounds", "extract_sounds", "generate_sounds", "audition_sound", "play_notes", "play_pattern",
+             "render_song", "record_audio", "cancel_job"},
+    # one state, twice is the same as once
     "sets": {"set_config", "select_project", "tag_sound", "panic"},
-    "replaces": {"delete_sound", "write_project", "assign_pads", "write_pattern", "restore_checkpoint", "forget_sound"},
-    # upload_sound and chop_sample replace an occupied slot when acknowledged; chop_sample and
-    # generate_lyria_chop_group write into a project; play_pattern and render_song rewrite scenes and put them back;
-    # sync_library and rebuild_library drop or renew library records
-    "unsettled": {"upload_sound", "chop_sample", "generate_lyria_chop_group", "play_pattern", "render_song",
-                  "sync_library", "rebuild_library"},
+    # it can replace or delete what is on the device or in the library
+    "replaces": {"write_project", "assign_pads", "write_pattern", "restore_checkpoint", "upload_sound", "load_sound", "chop_sample", "delete_sound", "forget_sound",
+                 "rebuild_library", "sync_library"},
 }
+ASKS_GOOGLE = {"generate_sounds", "critique_take", "search_sounds", "find_similar_sounds", "vibe_distance"}     # can send text or audio there
 
 
 def _tools():
@@ -49,17 +52,14 @@ def test_the_tools_are_exactly_these():
 
 
 def test_every_tool_says_what_it_does_to_the_device_and_the_library():
-    hints = {t.name: t.annotations for t in _tools().tools}
-    wrong = []
-    for kind, names in TOOLS.items():
-        for name in names & set(hints):
-            h = hints[name]
-            ok = {"reads": h.read_only_hint is True, "adds": h.read_only_hint is False and h.destructive_hint is False,
-                  "sets": h.read_only_hint is False and h.destructive_hint is False and h.idempotent_hint is True,
-                  "replaces": h.read_only_hint is False and h.destructive_hint is True, "unsettled": h.read_only_hint is False}[kind]
-            if not ok:
-                wrong.append((name, kind, h))
-    assert wrong == []
+    assert sum(map(len, TOOLS.values())) == len(set().union(*TOOLS.values())), "each tool has one place in the table"
+    said = {t.name: (t.annotations.read_only_hint, t.annotations.destructive_hint, t.annotations.idempotent_hint) for t in _tools().tools}
+    assert said == {name: KINDS[kind] for kind, names in TOOLS.items() for name in names}
+
+
+def test_a_tool_that_can_send_something_to_google_says_so():
+    said = {t.name: t.annotations.open_world_hint for t in _tools().tools}
+    assert said == {name: name in ASKS_GOOGLE for name in said}
 
 
 def test_tool_list_is_typed_and_cached():
@@ -105,6 +105,42 @@ def test_get_take_reads_takes_and_nothing_else():
             srv.get_take(take_id)
     with pytest.raises(ToolError, match="no take 'pattern-2'"):
         srv.get_take("pattern-2")
+
+
+def _generate(monkeypatch, client) -> tuple[dict, dict]:
+    """generate_sounds called by an MCP client: what it answers, and the job once it has ended."""
+    monkeypatch.setattr(GP, "_get_client", lambda *a, **k: client)
+
+    async def go():
+        async with Client(srv._server) as c:
+            started = _data(await c.call_tool("generate_sounds", {"brief": "a glass bell", "kind": "notes", "name": "bell", "max_sounds": 4}))
+            while (job := _data(await c.call_tool("job_status", {"job_id": started["job_id"]})))["status"] == "running":
+                await anyio.sleep(0.01)
+            return started, job
+    return anyio.run(go)
+
+
+def test_generate_sounds_is_a_job_whose_result_is_the_functions(virtual_device, monkeypatch):
+    fake = FakeClient(gapped())
+    started, job = _generate(monkeypatch, fake)
+    assert started["status"] == "running" and 25 < started["expected_seconds"] < 40
+    assert job["status"] == "done", job
+    result = job["result"]
+    assert [s["name"] for s in result["sounds"]] == ["bell 1", "bell 2", "bell 3", "bell 4"] and result["cost_usd"] == result["spend_today_usd"] == 0.10
+    assert len(fake.requests) == 1 and "a glass bell" in fake.requests[0]["input"]
+    direct = sampling.generate_sounds("a glass bell", "notes", max_sounds=4, name="bell", client=FakeClient(gapped()))
+    assert result.keys() == direct.keys() and [s["id"] for s in result["sounds"]] == [s["id"] for s in direct["sounds"]]
+    assert virtual_device.operations == [], "nothing is sent to the device"
+    spending = srv.get_status()["spending"]
+    assert (spending["today_usd"], spending["daily_limit_usd"]) == (0.20, 2.0)
+
+
+def test_the_daily_limit_reaches_the_agent_as_a_sentence(monkeypatch):
+    C.record_spend("lyria", "lyria-4", 1.95)
+    fake = FakeClient(gapped())
+    _started, job = _generate(monkeypatch, fake)
+    assert job["status"] == "failed" and fake.requests == []
+    assert job["error"].startswith("SpendLimitReached: not sent: this request costs $0.10 and $1.95 was already spent today") and "Only the human can raise it" in job["error"]
 
 
 def test_project_spec_compiles_over_a_saved_archive():

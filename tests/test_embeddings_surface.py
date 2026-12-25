@@ -342,6 +342,13 @@ def test_script_dry_run_and_no_key_refusal(home, never_online, capsys, monkeypat
     with pytest.raises(SystemExit) as ex:
         runpy.run_path(SCRIPT, run_name="__main__")
     assert ex.value.code == 0 and json.loads(capsys.readouterr().out)["missing"] == 3
+    monkeypatch.setattr(sys, "argv", ["embed_sounds.py"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    monkeypatch.setenv("GEMINI_API_KEY", "a-test-key")
+    with pytest.raises(SystemExit) as ex:
+        runpy.run_path(SCRIPT, run_name="__main__")
+    assert ex.value.code == 1 and "pass --yes" in capsys.readouterr().err and not os.path.exists(EMB.store_path()), "no terminal to ask at: nothing sent"
+    monkeypatch.delenv("GEMINI_API_KEY")
     monkeypatch.setattr(sys, "argv", ["embed_sounds.py", "--yes"])
     with pytest.raises(SystemExit) as ex:
         runpy.run_path(SCRIPT, run_name="__main__")
@@ -391,7 +398,12 @@ def test_tools_over_mcp_with_an_index_but_no_key(home, never_online):
     with pytest.raises(Exception, match="GEMINI_API_KEY"):
         srv.vibe_distance("song-test", ["lo-fi"])
     st = srv.get_status()
-    assert st["embedding_index"]["exists"] and st["gemini"]["embedding_model"] == EMB.MODEL
+    assert st["embedding_index"]["exists"] and st["gemini"]["embedding_model"] == EMB.MODEL and "in_words" not in st["embedding_index"]
+    import_id = next(rid for rid in lib.records if rid.startswith("wav-"))
+    store.drop(import_id)
+    store.save()
+    said = srv.get_status()["embedding_index"]["in_words"]
+    assert said.startswith("1 library sounds have no vector yet") and "ask the human to run" in said
 
 
 def test_extract_sounds_grows_the_library(home, never_online):

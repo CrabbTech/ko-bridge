@@ -281,9 +281,11 @@ def prepare_chopped_audio(
     screw_semitones: float = 0.0,
     source_bpm: float | None = None,
     target_bpm: float | None = None,
-    max_seconds: float | None = None,
+    start_s: float | None = None,
+    seconds: float | None = None,
 ) -> tuple[np.ndarray, bytes, dict[str, Any]]:
-    """Load, optionally pitch/screw or BPM-match, resample to `samplerate`, normalize, and encode to 16-bit PCM."""
+    """Load the file, or the window of it that `start_s` and `seconds` name, optionally pitch/screw or BPM-match, resample to
+    `samplerate`, normalize, and encode to 16-bit PCM. Audio that is then longer than the device takes is refused."""
     path = os.path.expanduser(wav_path)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"no such WAV: {path}")
@@ -294,10 +296,20 @@ def prepare_chopped_audio(
     elif x.shape[1] > 2:
         x = x[:, :2]
 
-    if max_seconds is not None and len(x) > int(max_seconds * sr):
-        x = x[: int(max_seconds * sr)]
+    whole_s = len(x) / sr
+    if start_s is not None or seconds is not None:
+        first = int(round((start_s or 0.0) * sr))
+        if first >= len(x):
+            raise ValueError(f"start_s {start_s:g} is at or beyond the end of the file, which is {whole_s:.1f} s long")
+        x = x[first: None if seconds is None else first + int(round(seconds * sr))]
+    window_s = len(x) / sr
 
     x, screw_info = screw_resample(x, int(sr), screw_semitones=screw_semitones, source_bpm=source_bpm, target_bpm=target_bpm)
+    limit, kind = (40.0, "mono") if x.shape[1] == 1 else (20.0, "stereo")
+    if len(x) / sr > limit:
+        slowed = "" if len(x) / sr == window_s else f", {len(x) / sr:.1f} s at the new speed"
+        raise ValueError(f"the audio to chop is {window_s:.1f} s long{slowed}, and the device takes at most {limit:.0f} s of a {kind} sample: "
+                         f"choose a part of it with start_s and seconds{'' if kind == 'mono' else ', or pass mono=True for up to 40 s'}")
 
     if int(sr) != int(samplerate):
         g = math.gcd(int(sr), int(samplerate))
@@ -309,13 +321,6 @@ def prepare_chopped_audio(
             x = x * float(10.0 ** (normalize_dbfs / 20.0) / peak)
 
     x = np.clip(x, -1.0, 1.0)
-    limit = 40.0 if x.shape[1] == 1 else 20.0
-    seconds = len(x) / samplerate
-    if seconds > limit:
-        max_frames = int((limit - 0.05) * samplerate)
-        x = x[:max_frames]
-        seconds = len(x) / samplerate
-
     x = apply_micro_fades(x, samplerate, fade_ms=2.0)
     pcm = (x * 32767.0).astype("<i2").tobytes()
     info = {
@@ -324,7 +329,7 @@ def prepare_chopped_audio(
         "samplerate": int(samplerate),
         "channels": int(x.shape[1]),
         "frames": int(len(x)),
-        "seconds": round(seconds, 3),
+        "seconds": round(len(x) / samplerate, 3),
         **screw_info,
     }
     return x, pcm, info

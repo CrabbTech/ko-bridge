@@ -28,28 +28,29 @@ from . import chopper as CH
 from . import config as C
 from . import embeddings as EMB
 from . import gemini_producer as GP
-from . import groove as GR
 from . import knowledge, player
 from . import library as L
 from . import project as PJ
+from . import sampling as S
 from .audio import find_audio_input
 from . import ep133 as E
-from .ep133 import DELETE_ACK, EP133, OVERWRITE_ACK, CheckpointKind, SampleRate
+from .ep133 import EP133, CheckpointKind, SampleRate
 from .jobs import Job, Jobs, check
 from .midi import Midi, find_port
 from .project import Group, PadLabel, PadSpec, PatternSpec, ProjectSpec
 
-INSTRUCTIONS = """ko-bridge controls a Teenage Engineering EP-133 K.O. II plugged into this computer.
-Start with get_guide("quickstart") (five moves, a minute to read), then get_status. The device's sounds live in a
-shared library (list_sounds, upload_sound); a project slot (1-9) holds pads, patterns, scenes, BPM and FX and is
-written as a whole from a spec (write_project, with assign_pads and write_pattern as short forms); every write is
-checkpointed and read back, one that fails that check is taken back, and restore_checkpoint puts a slot back to its state
-before the last write. A sound is copied into the library before its slot is replaced or deleted. panic silences the
-device. Playback from the Mac needs the device set to receive MIDI clock
-(human_steps("midi_clock_in")); play_pattern then records the result and grades it against the grid, play_notes plays
-pads live. Anything longer than about 25 s comes back at once as a job: poll job_status(job_id) and send no other
-device calls meanwhile. System settings cannot be read or written over USB: human_steps gives the key presses,
-and search_manual searches the device's own guide."""
+INSTRUCTIONS = """ko-bridge controls a Teenage Engineering EP-133 K.O. II plugged into this computer. It is a sampler: its
+sounds are whatever is sampled into it. Start with get_guide("quickstart") (from an idea to a beat, a minute to read), then
+get_status. Sounds live in slots that all projects share (list_sounds); search_sounds finds them in the library on this
+computer, generate_sounds makes any sound you can describe (about $0.10 a request, under a daily limit), and load_sound
+puts one on the device. A project slot (1-9) holds pads, patterns, scenes, BPM and FX: describe_project reads it,
+write_project writes it from a spec, assign_pads and write_pattern are the short forms. Every project write saves the slot
+as a checkpoint first, is read back, and is undone if it differs; restore_checkpoint puts the slot back to its state
+before the last write. Checkpoints do not hold sounds: what a sound slot held is copied into the library before it is
+replaced or deleted. play_notes plays pads live; play_pattern records a scene and grades it against the grid, which needs
+the device set to receive MIDI clock (human_steps("midi_clock_in")). panic silences the device. Anything longer than about
+25 s comes back at once as a job: poll job_status(job_id) and send no other device calls meanwhile. System settings cannot
+be read or written over USB: human_steps gives the key presses, and search_manual searches the device's own guide."""
 
 
 def _version() -> str:
@@ -104,7 +105,9 @@ SETTLE_SECONDS = 6.0
 NAME_LIMIT = 16
 
 RO = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+RO_GOOGLE = ToolAnnotations(read_only_hint=True, open_world_hint=True)             # reads, and can send text or audio to Google
 RW = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+RW_GOOGLE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True)
 SETS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 OVERWRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
 
@@ -112,7 +115,7 @@ Project = Annotated[int, Param(ge=1, le=9, description="project slot 1-9")]
 Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
-GuideTopic = Literal["quickstart", "device", "project", "library", "human", "manual"]
+GuideTopic = Literal["quickstart", "device", "project", "library", "sampling", "human", "manual"]
 HumanStepTopic = Literal[tuple(sorted(knowledge.HUMAN_STEPS))]
 MidiClock = Literal["unknown", "off", "in", "out"]
 
@@ -223,7 +226,29 @@ def _save_take(tid: str, recording, meta: dict[str, Any]) -> dict[str, Any]:
     recording.save(wav)
     info = {"take_id": tid, "wav": wav, "samplerate": recording.samplerate, "marks": recording.marks, **meta, **player.levels(recording)}
     C.write_json(C.file_path("takes", tid + ".json"), info)
-    return {k: v for k, v in info.items() if k != "marks"}
+    return _brief_take(info)
+
+
+def _brief_grade(grade: dict[str, Any]) -> dict[str, Any]:
+    """A grade without its lists of single events, onsets and silences."""
+    return {k: v for k, v in grade.items() if k not in ("events", "all_onsets_s", "silent_spans_s")}
+
+
+def _brief_take(info: dict[str, Any]) -> dict[str, Any]:
+    """A take's record without its lists of single events; `left_out` says how long each of them is."""
+    grade = info.get("grade") or {}
+    out = {k: v for k, v in info.items() if k not in ("marks", "expected", "midi_note_ons", "sent")}
+    if grade:
+        out["grade"] = _brief_grade(grade)
+    lists = {**{k: info[k] for k in ("expected", "midi_note_ons", "sent") if info.get(k)}, **{f"grade.{k}": grade[k] for k in grade.keys() - out.get("grade", {}).keys() if grade[k]}}
+    return {**out, **({"left_out": {k: len(lists[k]) for k in sorted(lists)}} if lists else {})}
+
+
+def _take_files() -> list[str]:
+    """The records of the takes, newest first."""
+    d = os.path.join(C.HOME, "takes")
+    files = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".json")] if os.path.isdir(d) else []
+    return sorted(files, key=os.path.getmtime, reverse=True)
 
 
 def _safe_id(take_id: str) -> str:
@@ -269,8 +294,9 @@ def _wav_to_pcm(path: str, samplerate: int, mono: bool, normalize_dbfs: float | 
 
 @mcp.tool(annotations=RO)
 def get_status() -> dict[str, Any]:
-    """Connection state of the EP-133, what the human has told the bridge about its settings, the active project, the
-    library summary, running jobs and recent takes. Call this first."""
+    """Connection state of the EP-133, what the human has told the bridge about its settings, the active project, how full the
+    sound slots are, running jobs, recent takes, what was spent today on generated sounds, and how many library sounds
+    semantic search cannot find yet. Call this first."""
     cfg = _cfg()
     ports, unusable = _ports(cfg)
     connected = bool(ports["midi_out"] and ports["midi_in"])
@@ -290,10 +316,9 @@ def get_status() -> dict[str, Any]:
         occupied = {int(n["id"]) for n in lib["sounds"]}
         out["library"] = {"listed_at": lib["time"], "sounds": len(occupied), "mb": round(sum(int(n["size"]) for n in lib["sounds"]) / 1e6, 2),
                           "first_free_slots_600_plus": [s for s in range(600, 1000) if s not in occupied][:8]}
-    takes_dir = os.path.join(C.HOME, "takes")
-    if os.path.isdir(takes_dir):
-        files = sorted((f for f in os.listdir(takes_dir) if f.endswith(".json")), key=lambda f: os.path.getmtime(os.path.join(takes_dir, f)))
-        out["takes"] = [f[:-5] for f in files][-10:]
+    takes = _take_files()
+    if takes:
+        out["newest_takes"] = [os.path.basename(f)[:-5] for f in takes[:10]]
     if connected and not JOBS.running() and _device_lock.acquire(timeout=0.2):
         try:
             out["active_project"] = EP133(port_hint=cfg.midi_hint).active_project()
@@ -304,11 +329,15 @@ def get_status() -> dict[str, Any]:
     secrets = C.load_secrets()
     out["gemini"] = {"api_key": "set" if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "missing",
                      "secrets_file": secrets.get("file"), "lyria_model": GP.LYRIA_MODEL, "embedding_model": EMB.MODEL,
-                     "note": "generate_lyria_chop_group, the Gemini path of critique_take and the semantic sound tools "
-                             "(search_sounds semantic=True, find_similar_sounds, vibe_distance) need the key; critique_take falls back to a labelled no-model path without it"}
+                     "note": "generate_sounds, find_similar_sounds and vibe_distance need the key; without it search_sounds(semantic=True) answers by words "
+                             "and critique_take with the measurements alone"}
+    out["spending"] = {"today_usd": round(C.spend_today(), 2), "daily_limit_usd": cfg.daily_spend_limit_usd,
+                       "note": "generate_sounds is what is counted and limited; only the human changes the limit, in config.json"}
     try:
         idx = EMB.index_status()
-        out["embedding_index"] = {k: idx.get(k) for k in ("exists", "items", "built", "stale", "missing", "changed", "action") if idx.get(k) is not None}
+        out["embedding_index"] = {k: idx.get(k) for k in ("exists", "items", "built", "stale", "missing", "changed") if idx.get(k) is not None}
+        if idx["stale"]:
+            out["embedding_index"]["in_words"] = f"{idx['missing']} library sounds have no vector yet, so search by meaning or by example does not find them: {idx['action']}"
     except Exception as e:   # the status must never fail because of the vector store
         out["embedding_index"] = {"error": f"{type(e).__name__}: {e}"}
     if cfg.midi_clock != "in":
@@ -318,7 +347,7 @@ def get_status() -> dict[str, Any]:
 
 @mcp.tool(annotations=RO)
 def get_guide(topic: GuideTopic = "quickstart", section: str | None = None) -> str:
-    """Reference: quickstart (a beat in five moves), device (what was verified on the real EP-133), project (the write_project spec), library (finding sounds: measured features, labels, meaning and examples; vibe distance), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
+    """Reference: quickstart (from an idea to a beat, and what costs money), device (what was measured on a real EP-133), project (the write_project spec), library (finding sounds: measured features, meaning, examples; judging a take), sampling (generate_sounds: any sound from a description), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
     return knowledge.guide(topic, section)
 
 
@@ -351,8 +380,8 @@ def set_config(midi_clock: MidiClock | None = None, default_bpm: Bpm | None = No
 # ------------------------------------------------------------------ sounds
 
 @mcp.tool(annotations=RO)
-def list_sounds(min_slot: Slot = 1, max_slot: Slot = 999, refresh: bool = True) -> dict[str, Any]:
-    """Occupied sample slots with name and size (factory banks: kick 1-99, snare 100-199, hat 200-299, perc 300-399, bass 400-499, melodic 500-599), and the free slots from 600 up. refresh=False reads the cached list."""
+def list_sounds(min_slot: Slot = 1, max_slot: Slot = 999, refresh: bool = True, limit: Annotated[int, Param(ge=1)] = 100) -> dict[str, Any]:
+    """The device's occupied sample slots with name, category, size and, for generated sounds, their description: the first `limit` between min_slot and max_slot, and in `next_page` the call that goes on. Also how many slots are occupied in all and per bank (kick 1-99, snare 100-199, hat 200-299, perc 300-399, bass 400-499, melodic 500-599, user 600-999), and the first free slots from 600 up. refresh=False reads the cached list."""
     lib = None if refresh else C.read_json(os.path.join(C.HOME, "library.json"))
     if lib is None:
         with _device() as (ep, _cfg_):
@@ -360,20 +389,22 @@ def list_sounds(min_slot: Slot = 1, max_slot: Slot = 999, refresh: bool = True) 
         listed_at = time.strftime("%Y-%m-%d %H:%M:%S")
     else:
         nodes, listed_at = lib["sounds"], lib["time"]
-    occupied = {int(n["id"]) for n in nodes}
+    nodes = {int(n["id"]): n for n in sorted(nodes, key=lambda n: int(n["id"]))}
     lib = L.Library()
+    slots = [slot for slot in nodes if min_slot <= slot <= max_slot]
     rows = []
-    for n in sorted(nodes, key=lambda n: int(n["id"])):
-        slot = int(n["id"])
-        if not min_slot <= slot <= max_slot:
-            continue
-        rec = lib.get(slot)
-        rows.append({"slot": slot, "name": (rec or {}).get("name") or n["name"], "category": (rec or {}).get("category"),
-                     "kb": round(int(n["size"]) / 1024, 1)})
-    free = [s for s in range(600, 1000) if s not in occupied]
-    return {"listed_at": listed_at, "occupied": len(occupied), "total_mb": round(sum(int(n["size"]) for n in nodes) / 1e6, 2),
-            "capacity_mb": 128, "sounds": rows, "free_slots_600_plus": free[:30], "free_count_600_plus": len(free),
-            "note": "sizes are raw PCM bytes (2 bytes per frame per channel); describe_sound gives rate, channels and seconds"}
+    for slot in slots[:limit]:
+        rec = lib.get(slot) or {}
+        rows.append({"slot": slot, "name": rec.get("name") or nodes[slot]["name"], "kb": round(int(nodes[slot]["size"]) / 1024, 1),
+                     **({"category": rec["category"]} if rec.get("category") else {}),
+                     **({"description": rec["description"][:80]} if rec.get("description") else {})})
+    out = {"listed_at": listed_at, "occupied": len(nodes), "by_bank": {bank: sum(lo <= slot <= hi for slot in nodes) for bank, lo, hi in L.BANKS},
+           "total_mb": round(sum(int(n["size"]) for n in nodes.values()) / 1e6, 2), "capacity_mb": 128, "sounds": rows}
+    if len(slots) > limit:
+        page = "" if limit == 100 else f", limit={limit}"
+        out["next_page"] = f"list_sounds(min_slot={slots[limit]}, max_slot={max_slot}, refresh=False{page}): {len(slots) - limit} more in this range"
+    free = [s for s in range(600, 1000) if s not in nodes]
+    return {**out, "free_slots_600_plus": free[:30], "free_count_600_plus": len(free), "note": "describe_sound gives a slot's rate, channels and seconds"}
 
 
 @mcp.tool(annotations=RO)
@@ -405,11 +436,11 @@ def _record_of_file(lib: L.Library, path: str) -> dict[str, Any] | None:
     return next((r for r in lib.records.values() if (own := (r.get("source") or {}).get("path")) and os.path.realpath(own) == real), None)
 
 
-@mcp.tool(annotations=RW)
+@mcp.tool(annotations=OVERWRITES)
 def upload_sound(wav_path: str, slot: Slot | None = None, name: str | None = None, samplerate: SampleRate = 46875, mono: bool = True,
                  normalize_dbfs: Annotated[float | None, Param(le=0, description="peak-normalise to this dBFS; None keeps the level")] = None,
                  acknowledge_overwrite: str | None = None, wait: bool | None = None) -> dict[str, Any]:
-    """Convert a WAV (any rate, mono or stereo) to the device's 16-bit PCM at `samplerate` and upload it into `slot` (default: the first free slot from 600), byte-verified by reading it back. Replacing an occupied slot needs acknowledge_overwrite="OVERWRITE SOUND N"; what it held is copied into the library first (`kept_copy` says where, and how load_sound puts it back). Long files run as a job (~24 KB/s)."""
+    """Convert a WAV (any rate, mono or stereo) to the device's 16-bit PCM at `samplerate` and upload it into `slot` (default: the first free slot from 600), byte-verified by reading it back. The device takes up to 20 s in stereo and 40 s in mono. Replacing an occupied slot, a factory sound too, needs acknowledge_overwrite="OVERWRITE SOUND N"; what it held is copied into the library first (`kept_copy` says where, and how load_sound puts it back). Long files run as a job (~24 KB/s)."""
     pcm, info = _wav_to_pcm(wav_path, samplerate, mono, normalize_dbfs)
     label = (name or os.path.splitext(os.path.basename(wav_path))[0])[:NAME_LIMIT]
     expected = len(pcm) / 24000.0 + len(pcm) / 30000.0 + 3.0 + _copy_seconds(slot)
@@ -487,10 +518,15 @@ def delete_sound(slot: Slot, acknowledge: Annotated[str, Param(description='must
 # ------------------------------------------------------------------ projects
 
 @mcp.tool(annotations=RO)
-def describe_project(project: Project) -> dict[str, Any]:
-    """Decode a project slot: assigned pads by group and keypad label (slot, trim, root, release, play mode), patterns with their events and fader lanes, scenes and the scene cursor, BPM, fader assignment, FX."""
+def describe_project(project: Project,
+                     patterns: Annotated[list[str] | None, Param(description='patterns to return in full, such as ["A01", "C02"]')] = None,
+                     pads: Annotated[Group | None, Param(description="group whose pads to return in full")] = None) -> dict[str, Any]:
+    """What a project slot holds. Pads by group and keypad label: slot, the sound's name, and only the fields that differ from a pad's defaults (no trim shown: the whole sample). Patterns with bars, the number of events and of points per fader lane. Scenes, song, scene cursor, BPM, effect, fader assignment and the base values that were set, output compressor, sidechain. `patterns` returns the events and lanes of the patterns it names (a full pattern is up to 27,000 characters, so ask for a few), `pads` every field of one group's pads."""
     with _device() as (ep, _c):
-        return ep.describe_project(project)
+        desc = ep.describe_project(project)
+    lib = L.Library()
+    known = {slot: lib.get(slot) or {} for slot in {p["slot"] for p in desc["pads"].values()}}
+    return PJ.summary(desc, {slot: {"name": r.get("name"), "frames": r.get("frames")} for slot, r in known.items()}, patterns, pads)
 
 
 def _spec(spec) -> ProjectSpec:
@@ -534,20 +570,20 @@ def _write(project: int, spec: ProjectSpec, label: str, reload: bool, wait: bool
 
 @mcp.tool(annotations=OVERWRITES)
 def write_project(project: Project, spec: Annotated[ProjectSpec, Param(description='the format of get_guide("project")')], reload: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot: compile the spec over the slot's current archive (unmentioned pads, patterns and members survive; `scene` changes scene 1 only, `scenes` replaces the whole list, neither leaves the scenes alone), checkpoint the slot, write, read back and compare byte for byte, then reload so the device plays it. When the comparison fails the previous archive is put back and this raises. `changes` in the result lists what the write did to the slot; describe_project shows the whole of it. About 13 s for a 60 KB project."""
+    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot: compile the spec over the slot's current archive (unmentioned pads, patterns and members survive; `scene` changes scene 1 only, `scenes` replaces the whole list, neither leaves the scenes alone), checkpoint the slot, write, read back and compare byte for byte, then reload so the device plays it. When the comparison fails the previous archive is put back and this raises. `changes` in the result lists what the write did to the slot; describe_project shows what it holds then. About 13 s for a 60 KB project."""
     return _write(project, _spec(spec), "write", reload, wait)
 
 
 @mcp.tool(annotations=OVERWRITES)
 def assign_pads(project: Project, pads: list[PadSpec], wait: bool | None = None) -> dict[str, Any]:
-    """Put sample slots on pads (group A-D, keypad label "." "0" "enter" "1".."9") with trim, root note, release and play mode. A pad's record is written whole, exactly as given: a field left out gets its default (trim the whole sample, amplitude 100, release 255, oneshot, no choke...), not the value the pad had, so repeat what should stay (describe_project shows it). Other pads and the rest of the project are untouched."""
+    """Put sample slots on pads (group A-D, keypad label "." "0" "enter" "1".."9") with trim, root note, release and play mode. A pad's record is written whole, exactly as given: a field left out gets its default (trim the whole sample, amplitude 100, release 255, oneshot, no choke...), not the value the pad had, so repeat what should stay (describe_project shows every field that is not at its default). Other pads and the rest of the project are untouched."""
     pads = [p if isinstance(p, PadSpec) else PadSpec.model_validate(p) for p in pads]
     return _write(project, ProjectSpec(pads=pads), "pads", True, wait)
 
 
 @mcp.tool(annotations=OVERWRITES)
 def write_pattern(project: Project, pattern: PatternSpec, bpm: Bpm | None = None, set_scene: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write one group pattern (events by 16th step or tick, fader lanes) and, by default, point scene 1 at it for its group: the other groups of scene 1, every other scene, the song and the scene cursor stay as they are (play_pattern(scene=1) plays it wherever the cursor is). set_scene=False leaves the scenes alone altogether; only a slot without any scene gets scene 1 from the pattern. bpm patches the project tempo."""
+    """Write one group pattern (events by 16th step or tick, fader lanes) and, by default, point scene 1 at it for its group: the other groups of scene 1, every other scene, the song and the scene cursor stay as they are. play_pattern(scene=1) is the way to be sure it is what plays. set_scene=False leaves the scenes alone altogether; only a slot without any scene gets scene 1 from the pattern. bpm patches the project tempo."""
     pattern = pattern if isinstance(pattern, PatternSpec) else PatternSpec.model_validate(pattern)
     spec = ProjectSpec(bpm=bpm, patterns=[pattern], scene=PJ.SceneSpec(patterns={pattern.group: pattern.number}) if set_scene else None)
     return _write(project, spec, f"{pattern.id}", True, wait)
@@ -612,10 +648,19 @@ class LiveNote(BaseModel):
         return PJ.pad_note(self.group, self.pad)
 
 
-@mcp.tool(annotations=RW)
+# The scene the device plays on the Mac's START when no scene is put in front: "cursor" (the one under the scene cursor) or
+# "first" (scene 1). Both were observed in October 2026; None: not settled, so the grade takes the cursor's and the result says so.
+START_PLAYS: Literal["cursor", "first"] | None = None
+_SCENE_ONE = "`scene=1` is the way to be sure that a pattern written with write_pattern is the one played and graded"
+_WITHOUT_SCENE = {"cursor": "Without `scene` the scene under the scene cursor plays and is graded.",
+                  "first": "Without `scene` scene 1 plays and is graded, wherever the scene cursor is.",
+                  None: f"Without `scene` nothing is written, and the grade is taken against the scene under the scene cursor, but the device may play scene 1 instead: {_SCENE_ONE}."}[START_PLAYS]
+
+
+@mcp.tool(annotations=RW, description=f"""Play a scene of the active project from the Mac and record it: MIDI START, then clock at `bpm` (default the bridge's default BPM, not the project's) for `bars` bars, then STOP. The result has the take (the USB audio), how many notes the device sent, and `grade`: how far the onsets are from the grid. The device must be set to receive MIDI clock (human_steps("midi_clock_in")). `project` selects a slot first. `scene` plays that scene: it is written into scene 1 for the play and the slot's archive is put back byte for byte afterwards, also when the play fails or is cancelled (two checkpointed writes, about 40 s more). {_WITHOUT_SCENE}""")
 def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, project: Project | None = None, name: str | None = None,
                  scene: int | None = None, wait: bool | None = None) -> dict[str, Any]:
-    """Play a scene of the active project from the Mac: MIDI START then clock at `bpm` (default the bridge's default BPM) for `bars` bars, then STOP. Records the USB audio to a take and the device's MIDI note output, and grades onsets against the grid. The device must be set to receive MIDI clock (human_steps("midi_clock_in")). `project` selects a slot first; `scene` plays that scene (it is written into scene 1 for the play and the slot's archive is put back byte for byte afterwards, also when the play fails or is cancelled: two checkpointed writes), otherwise whatever is in scene 1 plays."""
+    """Play a scene of the active project from the Mac, record and grade it (the description above is what an agent reads)."""
     cfg = _cfg()
     tempo = float(bpm or cfg.default_bpm)
     expected = bars * 240.0 / tempo + 6.0 + (4.0 + SETTLE_SECONDS if project else 0.0) + (40.0 if scene else 0.0)
@@ -630,6 +675,9 @@ def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, pr
             active = ep.active_project()
             if scene is None:
                 desc = ep.describe_project(active["project"]) if active.get("project") else {}
+                cursor = desc.get("scene_cursor") or 1
+                graded = 1 if START_PLAYS == "first" else cursor
+                desc = {**desc, "scene_cursor": graded} if desc else {}
                 out, res, expected_events = _clocked_play(ep, cfg2, desc, tempo, bars, record, job)
             elif active.get("project"):
                 with _any_scene_in_front(ep, active["project"], job) as (desc, put_in_front):
@@ -640,12 +688,17 @@ def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, pr
         out["project"] = active.get("project")
         if scene is not None:
             out["scene"] = scene
+        elif desc.get("scenes"):
+            out["graded_scene"] = graded
+            if START_PLAYS is None and cursor != 1:
+                out["graded_scene_note"] = f"scene {cursor}, the one under the cursor; the device may have played scene 1 instead: {_SCENE_ONE.replace('`', '')}"
         if "recording" in res:
             rec = res["recording"]
             grade = player.grade(rec, res["start_sample"], [e["time_s"] for e in expected_events]) if expected_events else {}
             take = _save_take(_take_id(name or "pattern"), rec, {"kind": "pattern", "bpm": tempo, "bars": bars, "start_sample": res["start_sample"],
                                                                "expected": expected_events, "grade": grade, "midi_note_ons": res["midi_note_ons"]})
-            out.update({"take": take, "grade": grade})
+            take.pop("grade", None)
+            out.update({"take": take, "grade": _brief_grade(grade)})
         return out
     return _run_or_job("play_pattern", name or "pattern", expected, wait, work)
 
@@ -723,7 +776,7 @@ def _any_scene_in_front(ep: EP133, project: int, job: Job | None):
 def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm | None = None, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
     """Record a project's whole song from the Mac with nobody at the device: for each song position its scene is copied into
     scene 1 (a checkpointed write, about 13 s), plays under MIDI clock for the length of its longest pattern and is
-    recorded, and the pieces are stitched into one WAV (plus one take per position with its MIDI grade). However this ends,
+    recorded, and the pieces are stitched into one WAV (plus one take per position with its timing grade). However this ends,
     the slot gets its original archive back. The device must be set to receive MIDI clock (101) once; the song mode of the
     device itself is not used. Runs as a job; cancel_job stops it, and the positions that were finished are stitched."""
     def work(job: Job | None) -> dict[str, Any]:
@@ -784,6 +837,7 @@ def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm |
         stitched = Recording(audio=audio, samplerate=sr)
         take = _save_take(_take_id(name or "song"), stitched, {"kind": "song", "project": project, "bpm": tempo, "song": song[: len(pieces)], "start_sample": 0,
                                                               "positions": takes})
+        take.pop("positions")
         meter = PJ.time_signature_note(desc, song[: len(pieces)])
         return {"song": take, "bpm": tempo, "seconds": round(len(audio) / sr, 2), "positions": takes, **({"time_signature": meter} if meter else {})}
     bars_total = 0
@@ -805,7 +859,7 @@ def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm |
 
 @mcp.tool(annotations=RW)
 def play_notes(notes: list[LiveNote], record: bool = True, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
-    """Play pads live from the Mac at the given times (group + keypad label, or MIDI note), on the active project; records the result and reports the measured note-to-audio latency of each hit."""
+    """Play pads live from the Mac at the given times (group + keypad label, or MIDI note), on the active project; records them into a take and reports the measured note-to-audio latency of each hit (`sent`, the first 100)."""
     notes = [n if isinstance(n, LiveNote) else LiveNote.model_validate(n) for n in notes]
     events = [{"time_s": n.time_s, "note": n.midi_note(), "velocity": n.velocity, "duration_s": n.duration_s, "channel": n.channel} for n in notes]
     length = max((e["time_s"] + e["duration_s"] for e in events), default=0.0)
@@ -816,7 +870,7 @@ def play_notes(notes: list[LiveNote], record: bool = True, name: str | None = No
             settled = _settle(job)
             with Midi(cfg.midi_hint) as midi:
                 res = player.play_notes(midi, events, audio_device=_audio_index(cfg, record), cancel=_cancel(job))
-        out: dict[str, Any] = {"sent": res["sent"], "settled_seconds": round(settled, 1), **_joined(res.get("warning"))}
+        out: dict[str, Any] = {"sent": res["sent"][:100], "sent_total": len(res["sent"]), "settled_seconds": round(settled, 1), **_joined(res.get("warning"))}
         if "recording" in res:
             out["latency_stats_ms"] = res.get("latency_stats_ms")
             out["take"] = _save_take(_take_id(name or "notes"), res["recording"], {"kind": "notes", "start_sample": res["start_sample"], "sent": res["sent"]})
@@ -840,51 +894,56 @@ def record_audio(seconds: Annotated[float, Param(gt=0, le=600)], name: str | Non
 
 
 @mcp.tool(annotations=RO)
-def list_takes() -> list[dict[str, Any]]:
-    """Recorded takes (newest last): id, kind, seconds, peak."""
-    d = os.path.join(C.HOME, "takes")
-    if not os.path.isdir(d):
-        return []
-    out = []
-    for f in sorted((f for f in os.listdir(d) if f.endswith(".json")), key=lambda f: os.path.getmtime(os.path.join(d, f))):
-        info = C.read_json(os.path.join(d, f), {}) or {}
-        out.append({k: info.get(k) for k in ("take_id", "kind", "seconds", "peak_dbfs", "bpm", "bars")})
-    return out
+def list_takes(limit: Annotated[int, Param(ge=1)] = 30) -> dict[str, Any]:
+    """The newest recorded takes, newest first: id, kind, seconds, peak, and bpm and bars where they apply. `total` says how many there are; a larger limit reaches the older ones."""
+    files = _take_files()
+    rows = [C.read_json(f, {}) or {} for f in files[:limit]]
+    return {"total": len(files), "takes": [{k: r[k] for k in ("take_id", "kind", "seconds", "peak_dbfs", "bpm", "bars") if r.get(k) is not None} for r in rows]}
 
 
-@mcp.tool(annotations=RO)
-def get_take(take_id: str) -> dict[str, Any]:
-    """A take's record: WAV path, levels, the events that were played or expected, and the timing grade."""
+def _take(take_id: str) -> dict[str, Any]:
     info = C.read_json(os.path.join(C.HOME, "takes", _safe_id(take_id) + ".json"))
     if info is None:
         raise FileNotFoundError(f"no take {take_id!r} (list_takes shows them)")
-    return {k: v for k, v in info.items() if k != "marks"}
+    return info
+
+
+@mcp.tool(annotations=RO)
+def get_take(take_id: str, detail: bool = False) -> dict[str, Any]:
+    """A take's record: WAV path, levels and the timing grade. The lists of single events (played, expected, sent by the device, each one's offset, onsets, silences) are left out and counted in `left_out`; detail=True returns them."""
+    info = _take(take_id)
+    return {k: v for k, v in info.items() if k != "marks"} if detail else _brief_take(info)
+
+
+ONSETS_SHOWN = 200
 
 
 @mcp.tool(annotations=RO)
 def measure_take(take_id: str, expected_times_s: list[float] | None = None, bpm: Bpm | None = None, ticks: list[int] | None = None) -> dict[str, Any]:
-    """Grade a take's onsets against expected times (seconds from the take's start mark, or ticks at a BPM); without them, list every onset and silent span."""
+    """Grade a take's onsets against expected times (seconds from the take's start mark, or ticks at a BPM; `bpm` defaults to the bridge's default BPM). Also lists the first 200 onsets and silent spans, with their totals, and the 4-band balance; without expected times that is all."""
     import soundfile as sf
     from .audio import Recording
 
-    info = get_take(take_id)
+    info = _take(take_id)
     audio, sr = sf.read(info["wav"], dtype="float32", always_2d=True)
     rec = Recording(audio=audio, samplerate=sr)
     start = int(info.get("start_sample") or 0)
     if ticks is not None:
         expected_times_s = [t * 60.0 / (float(bpm or _cfg().default_bpm) * PJ.PPQN) for t in ticks]
-    return player.grade(rec, start, expected_times_s or [])
+    out = player.grade(rec, start, expected_times_s or [])
+    for key, total in (("all_onsets_s", "onsets_total"), ("silent_spans_s", "silent_spans_total")):
+        out[total], out[key] = len(out[key]), out[key][:ONSETS_SHOWN]
+    return out
 
 
 # ------------------------------------------------------------------ the sample library
 
-Category = Literal[tuple(L.CATEGORIES)]
 Bank = Literal["kick", "snare", "hat", "perc", "bass", "melodic", "user"]
 
 
 @mcp.tool(annotations=RO)
 def library_status() -> dict[str, Any]:
-    """The companion sample library: how many sounds are indexed (device slots from the last backup, imports, uploads), how many are loaded on the device, when it was built, and the state of the vector index behind the semantic tools (missing or stale means: ask Tyler to run scripts/embed_sounds.py)."""
+    """The companion sample library: how many sounds are indexed (device slots from the last backup, imports, uploads), how many are loaded on the device, when it was built, and the state of the vector index behind the semantic tools: how many sounds have no vector yet, and what to ask the human for then."""
     lib = L.Library()
     return {**lib.status(), "embeddings": EMB.index_status(library=lib)}
 
@@ -899,39 +958,39 @@ def _index_summary(status: dict[str, Any]) -> dict[str, Any]:
     return {k: status[k] for k in keys if k in status and (status[k] not in (None, [], 0, False) or k in ("exists", "items", "stale"))}
 
 
+def _found(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Library rows without what they have nothing to say about; the slot stays, None for a sound that is not on the device."""
+    return [{k: v for k, v in row.items() if k == "slot" or v not in (None, [], False)} for row in rows]
+
+
 def _semantic_rows(hits: list[tuple[str, float]], lib: L.Library) -> list[dict[str, Any]]:
-    rows = []
-    for rid, sim in hits:
-        row = L.Library.row(lib.records[rid])
-        row["similarity"] = round(sim, 4)
-        rows.append(row)
-    return rows
+    return _found([{**L.Library.row(lib.records[rid]), "similarity": round(sim, 4)} for rid, sim in hits])
 
 
-@mcp.tool(annotations=RO)
+@mcp.tool(annotations=RO_GOOGLE)
 def search_sounds(query: str | None = None, labels: list[str] | None = None, exclude: list[str] | None = None,
                   min_seconds: float | None = None, max_seconds: float | None = None, pitched: bool | None = None,
                   bank: Bank | None = None, on_device: bool | None = None, pitch_class: str | None = None, limit: int = 25,
                   semantic: bool = False) -> dict[str, Any]:
     """Find sounds by words in their name or labels, by labels (a category such as kick, snare, hat_closed, hat_open, bass, reese, chord, pad, vocal, fx, plus descriptors such as short, long, punchy, bright, dark, tonal, noisy, stereo, and bank:kick..bank:melodic), by length, pitch, bank, or whether they are loaded on the device. list_labels shows every label with counts.
-    semantic=True ranks by meaning instead: the query is embedded with gemini-embedding-2 by one request inside this process (a fraction of a cent, cached by its words) and compared by cosine similarity with the vectors of every sound Tyler's embed_sounds script indexed; the filters still apply and each row carries `similarity`. `mode` says which ranking answered: without the vector index or without GEMINI_API_KEY the word search answers and `index`/`note` say what is missing (only Tyler can run the script). Use words or labels for what the measurements know (length, pitch, bank, brightness) and meaning for character ("dusty boom bap snare", "warm Rhodes stab")."""
+    semantic=True ranks by meaning instead: the query is sent to Google to be embedded (gemini-embedding-2, a fraction of a cent, cached by its words) and compared with the vectors of the library's sounds; the filters still apply and each row carries `similarity`. `mode` says which ranking answered: without the vector index or without GEMINI_API_KEY it is the word search, and `index` and `note` say what is missing. Use words, labels and filters for what is measured (length, pitch, bank) and meaning for character ("dusty boom bap snare", "warm Rhodes stab")."""
     lib = L.Library()
     filters = _filters(labels, exclude, min_seconds, max_seconds, pitched, bank, on_device, pitch_class)
     if not semantic or not (query or "").strip():
-        out: dict[str, Any] = {"mode": "words", "sounds": lib.search(query=query, limit=limit, **filters)}
+        out: dict[str, Any] = {"mode": "words", "sounds": _found(lib.search(query=query, limit=limit, **filters))}
         if semantic:
             out["note"] = "semantic search needs a query; the filters alone answered"
         return out
     store = EMB.Store.load()
     status = EMB.index_status(store, lib)
     if not store.exists:
-        return {"mode": "words", "sounds": lib.search(query=query, limit=limit, **filters), "index": _index_summary(status),
+        return {"mode": "words", "sounds": _found(lib.search(query=query, limit=limit, **filters)), "index": _index_summary(status),
                 "note": f"no vector index, so these are word matches: {status['action']}"}
     emb = EMB.Embedder()
     try:
         qvec = emb.embed_text(query)
     except GP.GeminiUnavailable as e:
-        return {"mode": "words", "sounds": lib.search(query=query, limit=limit, **filters), "index": _index_summary(status),
+        return {"mode": "words", "sounds": _found(lib.search(query=query, limit=limit, **filters)), "index": _index_summary(status),
                 "note": f"the query could not be embedded ({e}), so these are word matches"}
     hits = store.search(qvec, limit=limit, kinds=("sound",), keep=lambda rid, _rec: rid in lib.records and L.Library.matches(lib.records[rid], **filters))
     out = {"mode": "meaning", "query": query, "sounds": _semantic_rows(hits, lib), "index": _index_summary(status),
@@ -941,12 +1000,12 @@ def search_sounds(query: str | None = None, labels: list[str] | None = None, exc
     return out
 
 
-@mcp.tool(annotations=RO)
+@mcp.tool(annotations=RO_GOOGLE)
 def find_similar_sounds(like: str, start_s: float | None = None, seconds: float | None = None,
                         labels: list[str] | None = None, exclude: list[str] | None = None, min_seconds: float | None = None, max_seconds: float | None = None,
                         pitched: bool | None = None, bank: Bank | None = None, on_device: bool | None = None, pitch_class: str | None = None,
                         limit: int = 15) -> dict[str, Any]:
-    """Library sounds that sound like an example, by cosine similarity in gemini-embedding-2's space. `like` is a library sound (a slot number or id), a take id, a WAV path, or words. A library sound uses its stored vector (free); a take, a file, words, and any window (start_s/seconds, for a moment inside a recording) are embedded now inside this process (about $0.00016 per second of audio, cached, said in `query`). Only library sounds are ever returned: the index holds the library and nothing else. The usual filters apply. The result says when the index is missing or stale, which only Tyler's embed_sounds script fixes; the example itself is left out of the results."""
+    """Library sounds that sound like an example, by cosine similarity in gemini-embedding-2's space. `like` is a library sound (a slot number or id), a take id, a WAV path, or words. A library sound that has a stored vector costs nothing; one without, a take, a file, words, and any window (start_s/seconds, for a moment inside a recording) are sent to Google to be embedded (about $0.00016 per second of audio, cached; `query` says so), which needs GEMINI_API_KEY. Only library sounds that have a vector can be found; `index` says how many have none and what to ask the human for. The usual filters apply, and the example itself is left out."""
     lib = L.Library()
     store = EMB.Store.load()
     status = EMB.index_status(store, lib)
@@ -965,12 +1024,12 @@ def find_similar_sounds(like: str, start_s: float | None = None, seconds: float 
     return out
 
 
-@mcp.tool(annotations=RO)
+@mcp.tool(annotations=RO_GOOGLE)
 def vibe_distance(take_id: str, references: list[str], per_position: bool = True) -> dict[str, Any]:
-    """How far a recorded take sits from each reference in gemini-embedding-2's space (distance = 1 - cosine similarity; smaller is closer), beside the 4-band spectral report. A reference is a genre or mood description in words, a reference audio file (WAV path), a library sound, an indexed piece or another take. A song render is measured per position too (each scene's span of the stitched WAV, from the take's record), so the result shows where the track drifts from the brief. The take and its positions are embedded now inside this process (about $0.00016 per second of audio, so a cent or two for a song, cached for repeats); an indexed reference costs nothing. Distances say character, not tuning or timing: measure_take and critique_take keep those."""
-    info = get_take(take_id)
+    """How far a recorded take sits from each reference in gemini-embedding-2's space (distance = 1 - cosine similarity; smaller is closer), beside the 4-band spectral report. A reference is a genre or mood in words, an audio file (WAV path), a library sound or another take. A song render is measured per position too, so the result shows where the track drifts from the brief. The take, its positions and every reference without a stored vector are sent to Google to be embedded (about $0.00016 per second of audio, so a cent or two for a song, cached for repeats), which needs GEMINI_API_KEY. Distances are about character, not tuning or timing: measure_take grades the timing."""
+    info = _take(take_id)
     if not references:
-        raise ValueError("give at least one reference: words (a genre or mood), a WAV path, a library sound, a piece id or a take id")
+        raise ValueError("give at least one reference: words (a genre or mood), a WAV path, a library sound or a take id")
     x, sr = EMB.read_audio(info["wav"])
     lib = L.Library()
     store = EMB.Store.load()
@@ -1007,39 +1066,40 @@ def tag_sound(sound: str, add: list[str] | None = None, remove: list[str] | None
 
 
 @mcp.tool(annotations=RW)
-def import_sounds(paths: list[str], tags: list[str] | None = None, origin: str | None = None, license_note: str | None = None) -> list[dict[str, Any]]:
-    """Copy WAVs into the library and index them with measured features and guessed labels, without touching the device; load_sound puts one on a slot later. Record where they came from and under what licence."""
+def import_sounds(paths: list[str], tags: list[str] | None = None, origin: str | None = None, license_note: str | None = None) -> dict[str, Any]:
+    """Copy WAVs, or every WAV of a folder, into the library and index them with measured features and guessed labels, without touching the device; load_sound puts one on a slot later. Record where they came from and under what licence. The result has the number of files and the first 20 of the new records."""
     lib = L.Library()
-    out = []
+    imported = []
     for p in paths:
         p = os.path.expanduser(p)
         files = sorted(glob.glob(os.path.join(p, "*.wav")) + glob.glob(os.path.join(p, "*.WAV"))) if os.path.isdir(p) else [p]
         for f in files:
-            out.append(L.Library.row(lib.import_wav(f, tags=tags, origin=origin, license_note=license_note)))
-    return out
+            imported.append(lib.import_wav(f, tags=tags, origin=origin, license_note=license_note))
+    return {"imported": len(imported), "sounds": [L.Library.row(r) for r in imported[:20]],
+            **({"note": "only the first 20 are listed; search_sounds finds the others"} if len(imported) > 20 else {})}
 
 
 @mcp.tool(annotations=RW)
 def extract_sounds(wav_path: str, mode: L.ExtractMode = "hits", max_sounds: Annotated[int, Param(ge=1, le=48)] = 12, prefix: str | None = None,
                    tags: list[str] | None = None, origin: str | None = None, max_seconds: float | None = None,
                    centroid_min_hz: float | None = None, centroid_max_hz: float | None = None) -> dict[str, Any]:
-    """Grow the library from a longer recording or generation (a Lyria piece, a sampled loop, a field recording): cut it into single sounds and add each to the library as a record with measured features and labels. mode "hits" takes transient one-shots (drum hits, stabs), "notes" held pitched notes (bass, pads, voices), "phrases" silence-delimited passages. The pieces are ranked by level and kept distinct, up to max_sounds; centroid_min_hz/centroid_max_hz keep only hits of a brightness (kicks under 200 Hz, snares 800-4000, shouts 500-3000). Nothing goes to the device until load_sound; the new sounds join the vector index when Tyler next runs scripts/embed_sounds.py (the result says so). This is how generated material belongs in a song: as library sounds the sequencer plays on its grid, not as loops played back. forget_sound drops a cut that was not worth keeping."""
+    """Cut a longer recording (a sampled loop, a field recording, the piece of a generate_sounds result) into single sounds and add each to the library with measured features and labels. mode "hits" takes transient one-shots (drum hits, stabs), "notes" held pitched notes separated by silence, "phrases" passages separated by silence, "events" sounds that ring into each other, such as struck chords, "windows" stretches of continuous material. Up to max_sounds are kept, and of hits, notes and phrases that are alike only one; centroid_min_hz/centroid_max_hz keep only sounds of a brightness (kicks under 200 Hz, snares 800-4000, shouts 500-3000). Nothing goes to the device until load_sound. forget_sound drops a cut that is not worth keeping."""
     lib = L.Library()
     res = lib.extract_sounds(wav_path, mode=mode, max_sounds=max_sounds, prefix=prefix, tags=tags, origin=origin, max_seconds=max_seconds,
                              centroid_min_hz=centroid_min_hz, centroid_max_hz=centroid_max_hz)
     res["sounds"] = [L.Library.row(r) for r in res.pop("records")]
-    res["note"] = ("the new sounds are library records (search_sounds finds them by words and features now); ask Tyler to run "
-                   "`uv run python scripts/embed_sounds.py` so they join the vector index, and load_sound to put one on a device slot")
+    res["note"] = (f"the new sounds are in the library: search_sounds finds them by words and features now, and by meaning once the human has run `{EMB.SCRIPT}`; "
+                   "load_sound puts one on the device")
     return res
 
 
 @mcp.tool(annotations=OVERWRITES)
 def forget_sound(sound: str, delete_file: bool = False) -> dict[str, Any]:
-    """Drop a library record that is not on the device (an import or an extracted sound) and, with delete_file, its WAV under library/wav; it leaves the vector index at Tyler's next embed_sounds run. Device slots are removed with delete_sound instead."""
+    """Drop a library record that is not on the device (an import or an extracted sound) and, with delete_file, its WAV under library/wav, which cannot be undone. A sound on the device is removed with delete_sound instead."""
     return L.Library().forget(sound, delete_file=delete_file)
 
 
-@mcp.tool(annotations=RW)
+@mcp.tool(annotations=OVERWRITES)
 def load_sound(sound: str, slot: Slot | None = None, samplerate: SampleRate = 46875, mono: bool = True, acknowledge_overwrite: str | None = None,
                wait: bool | None = None) -> dict[str, Any]:
     """Upload a library sound (by id) to a device slot (default the first free from 600), converted and byte-verified; the library then knows which slot holds it, and the slot's record keeps the sound's description, category, tags and origin. Replacing an occupied slot needs acknowledge_overwrite, as in upload_sound."""
@@ -1054,7 +1114,7 @@ def load_sound(sound: str, slot: Slot | None = None, samplerate: SampleRate = 46
     return upload_sound(path, slot=slot, name=rec.get("name"), samplerate=samplerate, mono=mono, acknowledge_overwrite=acknowledge_overwrite, wait=wait)
 
 
-@mcp.tool(annotations=RW)
+@mcp.tool(annotations=OVERWRITES)
 def sync_library(wait: bool | None = None) -> dict[str, Any]:
     """Bring the library in line with the device: index slots it does not know (read from the device, about 7 s each) and forget slots that were deleted on the device."""
     def work(job: Job | None) -> dict[str, Any]:
@@ -1063,21 +1123,33 @@ def sync_library(wait: bool | None = None) -> dict[str, Any]:
     return _run_or_job("sync_library", "library-sync", 20.0, wait, work)
 
 
-@mcp.tool(annotations=RW)
+@mcp.tool(annotations=OVERWRITES)
 def rebuild_library(backup: str | None = None) -> dict[str, Any]:
     """Re-index every device slot from the newest complete backup with sounds (or the named backup folder; one that was cut short is refused), keeping imports and tags; a few seconds, no device traffic."""
     return L.Library().rebuild_from_backup(backup)
 
 
-# ------------------------------------------------------------------ chopping, groove & Gemini/Lyria producer
+# ------------------------------------------------------------------ making sounds, chopping, a critic
 
-@mcp.tool(annotations=RW)
+@mcp.tool(annotations=RW_GOOGLE)
+def generate_sounds(brief: str, kind: S.SoundKind, max_sounds: Annotated[int, Param(ge=1, le=S.MAX_SOUNDS)] = 12, name: str | None = None,
+                    bpm: Bpm | None = None, bars: Bars | None = None, key: str | None = None, seconds: Annotated[float | None, Param(gt=0)] = None,
+                    vocals: bool = False, verbatim: bool = False, wait: bool | None = None) -> dict[str, Any]:
+    """Make any sound you can describe, for when the library has nothing that fits: Google's Lyria 4 makes a piece from `brief`, which is cut by `kind` into sounds for the library, or for kind "loop" into WAVs for chop_sample (get_guide("sampling")). Each call costs about $0.10 and counts toward the human's daily limit. Nothing is sent to the device; it runs as a job of about 30 s."""
+    def work(_job: Job | None) -> dict[str, Any]:
+        return S.generate_sounds(brief, kind, max_sounds=max_sounds, name=name, bpm=bpm, bars=bars, key=key, seconds=seconds, vocals=vocals, verbatim=verbatim)
+    return _run_or_job("generate_sounds", kind, 30.0, wait, work)
+
+
+@mcp.tool(annotations=OVERWRITES)
 def chop_sample(
     wav_path: str,
     group: Group = "C",
+    start_s: Annotated[float | None, Param(ge=0, description="where the part to chop starts in the file")] = None,
+    seconds: Annotated[float | None, Param(gt=0, description="how long the part to chop is, before any change of speed")] = None,
     mode: CH.ChopMode = "hybrid",
     num_slices: Annotated[int, Param(ge=1, le=12)] = 12,
-    screw_semitones: Annotated[float, Param(ge=-12.0, le=12.0, description="turntable/SP-1200 pitch+speed shift in semitones (-3.5 for Houston DJ Screw)")] = 0.0,
+    screw_semitones: Annotated[float, Param(ge=-12.0, le=12.0, description="pitch and speed together, as on a turntable, in semitones; -3.5 is a slow chopped-and-screwed feel")] = 0.0,
     source_bpm: float | None = None,
     target_bpm: float | None = None,
     samplerate: SampleRate = 46875,
@@ -1090,12 +1162,13 @@ def chop_sample(
     acknowledge_overwrite: str | None = None,
     wait: bool | None = None,
 ) -> dict[str, Any]:
-    """Auto-chop a loop, breakbeat, or musical stem across up to 12 pads of `group` (default Group C: pads 1..9, 0, ., enter).
+    """Cut a loop, a breakbeat or a part of a longer recording (start_s, seconds) into up to 12 slices and put them on the pads of `group`, in the order 1-9, 0, ".", "enter".
 
-    By default (`shared_slot=True`), uploads the resampled/screwed loop into ONE sample slot and assigns all 12 pads
-    using non-destructive `trim_start`/`trim_end` frame boundaries, `choke=True`, and `time_mode='reverse'` on pad
-    `enter` — saving 11 SysEx transfers (~2.5 minutes). Set `upload=False` to preview slice boundaries and PadSpecs
-    without touching the hardware, or pass `project` to immediately assign the 12 pads in that project slot.
+    mode "hybrid": pads 1-8 are eighths of the loop, moved to the nearest attack, 9, 0 and "." its strongest other attacks, "enter" its end played
+    backwards; "equal": equal parts; "transients": the strongest attacks. target_bpm with source_bpm, or screw_semitones, changes speed and pitch
+    together. The audio goes into ONE sample slot, and each pad plays its part of it by trim, one pad cutting off the other (choke); shared_slot=False
+    uploads every slice into a slot of its own. With `project` the pads are written into that project, else `pads` in the result is what assign_pads
+    takes. upload=False only shows the slices. Audio longer than the device takes (20 s in stereo, 40 s in mono) is refused.
     """
     audio, pcm, info = CH.prepare_chopped_audio(
         wav_path,
@@ -1105,6 +1178,8 @@ def chop_sample(
         screw_semitones=screw_semitones,
         source_bpm=source_bpm,
         target_bpm=target_bpm,
+        start_s=start_s,
+        seconds=seconds,
     )
     slices = CH.detect_chop_slices(audio, samplerate, num_slices=num_slices, mode=mode, reverse_last_pad=reverse_last_pad)
     eff_bpm = float(target_bpm or source_bpm or _cfg().default_bpm)
@@ -1203,58 +1278,17 @@ def chop_sample(
     }
 
 
-@mcp.tool(annotations=RW)
-def generate_lyria_chop_group(
-    prompt: str,
-    bpm: Bpm = 68.0,
-    bars: Bars = 4,
-    group: Group = "C",
-    screw_semitones: float = -3.0,
-    mode: CH.ChopMode = "hybrid",
-    samplerate: SampleRate = 46875,
-    slot: Slot | None = None,
-    project: Project | None = None,
-    upload: bool = True,
-    wait: bool | None = None,
-) -> dict[str, Any]:
-    """Generate an instrumental loop with Google Lyria 3.5 (a paid call, about $0.08; GEMINI_API_KEY from
-    ~/Music/ko-bridge/secrets.env), apply the optional `screw_semitones` turntable pitch/time shift, and auto-chop it
-    across 12 pads of `group`. When Lyria is unavailable or fails this reports the error: nothing is synthesized in its
-    place (the library holds real samples only)."""
-    stem = GP.generate_lyria_stem(prompt=prompt, bpm=float(bpm), bars=int(bars))
-    chop = chop_sample(
-        wav_path=stem["wav_path"],
-        group=group,
-        mode=mode,
-        num_slices=12,
-        screw_semitones=screw_semitones,
-        source_bpm=float(bpm),
-        samplerate=samplerate,
-        mono=False,
-        reverse_last_pad=True,
-        shared_slot=True,
-        slot=slot,
-        project=project,
-        upload=upload,
-        wait=wait,
-    )
-    return {"stem": stem, "chop": chop}
-
-
-@mcp.tool(annotations=RO)
+@mcp.tool(annotations=RO_GOOGLE)
 def critique_take(
     take_id: str,
     target_vibe: str = "Houston Chop & Screw beat with warm sub-bass, crisp snare pocket, and smooth sample chops",
     use_gemini: bool = True,
 ) -> dict[str, Any]:
-    """Closed-loop audio critic: a recorded take's 4-band spectral balance (sub, low-mid mud, mid, high air), crest
-    factor, clipping and dual-band onset accuracy, then the WAV itself sent to `gemini-3.1-pro-preview` for a structured
-    producer critique with concrete pad/fader/swing adjustments (the recording leaves the machine). Without
-    GEMINI_API_KEY, or with `use_gemini=False`, the DSP reading comes back alone and `model` says no model was used."""
-    info = get_take(take_id)
+    """Measure a recorded take: 4-band balance (sub, low, mid, high), crest factor, clipping, warnings, and its timing grade. With GEMINI_API_KEY set this also sends the recording to Google, where `gemini-3.1-pro-preview` listens to it and returns a critique against `target_vibe` with suggested changes: a paid request, and an opinion that can be wrong. Without the key, or with use_gemini=False, nothing is sent and the measurements come back alone."""
+    info = _take(take_id)
     return GP.critique_take_with_gemini(
         wav_path=info["wav"],
-        grade_report=info.get("grade"),
+        grade_report=_brief_grade(info.get("grade") or {}),
         target_vibe=target_vibe,
         use_gemini=use_gemini,
     )
@@ -1273,8 +1307,14 @@ def job_status(job_id: str) -> dict[str, Any]:
 
 @mcp.tool(annotations=RO)
 def list_jobs() -> list[dict[str, Any]]:
-    """Running and recent jobs."""
-    return [j.snapshot() for j in JOBS.all()]
+    """Running and recent jobs, oldest first. A finished one is listed without its result, which job_status(job_id) returns."""
+    rows = []
+    for job in JOBS.all():
+        row = job.snapshot()
+        if job.done:
+            row = {k: row[k] for k in ("job_id", "kind", "name", "status", "elapsed_seconds")} | ({"error": row["error"][:160]} if row["error"] else {})
+        rows.append(row)
+    return rows
 
 
 @mcp.tool(annotations=RW)
