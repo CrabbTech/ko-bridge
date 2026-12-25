@@ -290,3 +290,23 @@ Human steps added: one power cycle (hold the power switch off, wait, power on) a
   metadata write with status 1 "invalid length" after the PCM had already landed, leaving a nameless slot ("644.pcm");
   16-character names had all succeeded. The epsysex docs give 20; ko-bridge now clamps names to 16. The nine synthesized
   riddim slots (636-644) were deleted at Tyler's request after confirming each one's name.
+
+## Addendum 2026-12-24: a write never deletes, and START plays the cursor's scene
+
+Two measurements on the same instrument. The firmware version of the unit on that day was not read, so whether the
+differences from October come from an update is not known.
+
+- **A project write adds and replaces files and never deletes any.** A 10,752-byte archive written over a 61,952-byte
+  project read back at 58,880 bytes, with the pattern files it lacked still present; the slot's own empty 4,096-byte archive
+  written over a project changed nothing. So `restore_checkpoint` puts back everything a slot held and cannot remove what was
+  added since, and a slot cannot be emptied or shrunk by writing. This corrects three places above: "Protocol facts checked
+  against this device" (archives "read back byte-exact after a write": only when the slot holds no file the archive lacks),
+  "Recommended device-layer API", item 15 ("undo for 6": without the removal), and "Writes", row 5, as a guide to what
+  a write does: there a 57,856-byte archive over the 81,920-byte copy from row 2 read back identical, so in October the
+  slot did shrink.
+- **An external MIDI START plays the scene under the scene cursor**, four trials out of four: with the cursor on scenes 2,
+  3, 1 and 2 the device played scenes 2, 3, 1 and 2. This corrects "Which scene the Mac's START plays is device-state
+  dependent" in "Addendum: synthesized sound set, drum and bass render, and three more device facts", where cursor 2 and
+  cursor 3 still played scene 1. The copy of the wanted scene into slot 1 described there is gone: `render_song` and
+  `play_pattern(scene=n)` move the cursor for the play and move it back. "Protocol facts" and "Addendum: first songs, the
+  sample library, song mode", which say that START plays the cursor scene, stand.

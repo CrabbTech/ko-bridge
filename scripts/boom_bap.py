@@ -101,7 +101,7 @@ def stage_source(project: int) -> str:
     print("write:", {k: w[k] for k in ("bytes", "write_seconds", "identical", "checkpoint")})
     r = srv.play_pattern(bpm=SRC_BPM, bars=2, record=True, name="boombap-src", wait=True)
     take = r["take"]
-    g = r.get("grade", {})
+    g = srv.get_take(take["take_id"], detail=True).get("grade", {})
     high = [ev for ev in g.get("events", []) if ev.get("band") == "high"]
     print("source take:", take["take_id"], "| midi note-ons", r["midi_note_ons"], "of", r["expected_events"], "| matched", g.get("matched"), "high-band", len(high),
           "| peak", take.get("peak_dbfs"), "dBFS", "| warning", r.get("warning") or take.get("warning"))
@@ -391,7 +391,7 @@ def stage_render(project: int, name: str, positions: list[int] | None) -> None:
     r = srv.render_song(project, positions=positions, name=name, wait=True)
     print("song:", r["song"]["take_id"], r["song"]["wav"], f"{r['seconds']} s", "peak", r["song"].get("peak_dbfs"), "dBFS")
     for p in r["positions"]:
-        g = srv.get_take(p["take_id"]).get("grade", {})
+        g = srv.get_take(p["take_id"], detail=True).get("grade", {})
         high = [ev["offset_ms"] for ev in g.get("events", []) if ev.get("band") == "high" and ev.get("offset_ms") is not None]
         import numpy as np
         hs = f"{len(high)} high-band, mean {np.mean(high):.1f} ms, std {np.std(high):.1f} ms" if high else "no high-band matches"

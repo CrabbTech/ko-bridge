@@ -60,7 +60,9 @@ def main() -> int:
         out["render"] = {"take_id": r["song"]["take_id"], "wav": srv.get_take(r["song"]["take_id"])["wav"], "seconds": r["song"]["seconds"],
                          "midi_note_ons": pos["midi_note_ons"], "expected": grade.get("expected"), "matched": grade.get("matched"),
                          "high_band_offsets_ms": high, "peak_dbfs": grade.get("peak_dbfs"), "spectral": (grade.get("spectral_mix") or {}).get("bands_dbfs")}
-        out["dsp_critique"] = srv.critique_take(r["song"]["take_id"], use_gemini=False)["critique"]["spectral_balance_assessment"]
+        mix = srv.critique_take(r["song"]["take_id"], use_gemini=False)["dsp"]["spectral_mix"]
+        out["dsp_critique"] = (f"RMS {mix.get('rms_dbfs')} dBFS, Peak {mix.get('peak_dbfs')} dBFS, Crest {mix.get('crest_factor_db')} dB, "
+                               f"Bands: {mix.get('bands_dbfs', {})}. Warnings: {mix.get('warnings') or 'None — balanced spectral profile.'}")
     finally:
         if not a.keep:
             ep.write_project(a.project, before, "after-lyria-chop", reload=True)

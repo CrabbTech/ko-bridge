@@ -55,19 +55,16 @@ def low_transients(x: np.ndarray, sr: int, low_hz: float = 35.0, high_hz: float 
 
 
 def bandpass(x: np.ndarray, sr: int, low_hz: float, high_hz: float) -> np.ndarray:
-    """Zero-phase 4th-order Butterworth bandpass filter."""
+    """Zero-phase band-pass: a 6th-order Butterworth run forwards and backwards, so 6 dB down at both edges. From 0.97 of half the
+    sample rate on, the upper edge is left out."""
     if len(x) < 32:
         return x.astype(np.float64)
     nyq = sr / 2.0
-    lo = max(0.002, min(0.92, low_hz / nyq))
-    hi = max(lo + 0.005, min(0.98, high_hz / nyq))
-    if hi >= 0.97:
-        sos = butter(4, lo, btype="highpass", output="sos")
-    elif lo <= 0.005:
-        sos = butter(4, hi, btype="lowpass", output="sos")
-    else:
-        sos = butter(4, [lo, hi], btype="bandpass", output="sos")
-    return sosfiltfilt(sos, x.astype(np.float64))
+    lo = min(0.92, low_hz / nyq)
+    hi = max(lo * 1.02, min(0.98, high_hz / nyq))
+    sos = butter(6, lo, btype="highpass", output="sos") if hi >= 0.97 else butter(6, [lo, hi], btype="bandpass", output="sos")
+    # mirrored for four periods of the lower edge: with less, a tone cut off at the end of the signal leaks into the sub band
+    return sosfiltfilt(sos, x.astype(np.float64), padtype="even", padlen=min(len(x) - 1, int(4 * sr / low_hz)))
 
 
 def spectral_mix_report(audio: np.ndarray, sr: int) -> dict:

@@ -71,9 +71,41 @@ def test_a_tone_is_reported_in_its_own_band(hz, band, far):
     assert (report["rms_dbfs"], report["clipped_samples"]) == (-9.0, 0)
 
 
-@pytest.mark.xfail(strict=True, reason="bandpass takes no edge under 0.005 of half the sample rate (120 Hz at 48 kHz) for the lower one and widens the upper "
-                                       "one: at 48 kHz the band 80-250 Hz is everything under 250 Hz, and 20-80 Hz everything under about 170 Hz")
 @pytest.mark.parametrize("hz, band, other", [(50, "sub_20_80hz", "low_80_250hz"), (150, "low_80_250hz", "sub_20_80hz")])
 def test_the_sub_and_the_low_band_are_told_apart(hz, band, other):
     bands = an.spectral_mix_report(_sine(hz), SR)["bands_dbfs"]
     assert bands[band] - bands[other] > 20
+
+
+RATES = (26250, 46875, 48000)
+
+
+@pytest.mark.parametrize("sr", RATES)
+@pytest.mark.parametrize("phase", [0.0, 1.0])
+@pytest.mark.parametrize("hz, band", [(30, 0), (50, 0), (100, 1), (150, 1), (300, 2), (1000, 2), (6000, 3), (12000, 3)])
+def test_a_tone_has_its_level_in_its_own_band_at_every_rate(hz, band, phase, sr):
+    """At phase 1 the tone starts and ends in the middle of a swing, as a cut recording does."""
+    tone = 0.5 * np.sin(2 * np.pi * hz * np.arange(2 * sr) / sr + phase)
+    levels = list(an.spectral_mix_report(tone, sr)["bands_dbfs"].values())
+    assert levels[band] == pytest.approx(-9.03, abs=1.0)
+    assert all(level < levels[band] - 12 for i, level in enumerate(levels) if abs(i - band) > 1), levels
+
+
+def test_a_strong_sub_is_not_muddy():
+    x = _sine(50) + _sine(1000, level=0.05)
+    assert not any("muddy" in w for w in an.spectral_mix_report(x, SR)["warnings"]), "20 dB of sub over the mids, and nothing at 80-250 Hz"
+
+
+@pytest.mark.parametrize("sr, sub_db", [(26250, -23.4), (46875, -25.9), (48000, -26.0)])
+def test_white_noise_reads_as_the_widths_of_the_bands(sr, sub_db):
+    """A flat spectrum has in each band the share width / (sr / 2) of its energy. At 48 kHz, against the whole: 20-80 Hz
+    10 log10(60 / 24000) = -26.0 dB, 80-250 Hz -21.5, 250-4000 Hz -8.1, 4-20 kHz -1.8. The low band is 13.4 dB under the mids
+    at every rate, far from the 6.5 dB over them that is called muddy. The sub is 23.4 to 26.0 dB under the whole, and the
+    warning for a thin one starts at 18: with these thresholds a flat spectrum has a thin sub, and only that."""
+    noise = np.random.default_rng(3).normal(0, 0.1, 20 * sr)
+    report = an.spectral_mix_report(noise, sr)
+    widths = (60, 170, 3750, min(20000, 0.48 * sr) - 4000)
+    flat = [10 * np.log10(w / (sr / 2)) for w in widths]
+    assert flat[0] == pytest.approx(sub_db, abs=0.05)
+    assert [level - report["rms_dbfs"] for level in report["bands_dbfs"].values()] == pytest.approx(flat, abs=0.8)
+    assert [w.split(":")[0] for w in report["warnings"]] == ["thin sub-bass"]

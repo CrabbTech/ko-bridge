@@ -507,3 +507,20 @@ def test_audio_input_is_not_guessed(fakes):
     assert "EP-133 A" in str(caught.value) and "EP-133 B" in str(caught.value)
     fakes.use(FakeSoundDevice(OTHERS))
     assert audio.find_audio_input("EP-133") is None
+
+
+# ----------------------------------------------------------------------------- the grade
+
+@pytest.mark.parametrize("off_ms", [12.0, -12.0], ids=["late", "early"])
+def test_a_late_stroke_has_a_positive_offset_and_an_early_one_a_negative(off_ms):
+    sr, start = 48000, 24000
+    times = [0.25 * i for i in range(8)]
+    stroke = np.random.default_rng(1).uniform(-0.8, 0.8, sr // 10) * np.exp(-np.arange(sr // 10) / (0.02 * sr))
+    x = np.zeros(3 * sr, np.float32)
+    for t in times:
+        at = start + round((t + off_ms / 1000) * sr)
+        x[at: at + len(stroke)] += stroke
+    grade = player.grade(audio.Recording(np.stack([x, x], axis=1), sr), start, times)
+    assert (grade["expected"], grade["matched"]) == (8, 8)
+    assert grade["offset_stats_ms"]["mean_ms"] == pytest.approx(off_ms, abs=0.5)
+    assert [e["offset_ms"] for e in grade["events"]] == pytest.approx([off_ms] * 8, abs=0.5)

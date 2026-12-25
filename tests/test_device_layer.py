@@ -12,6 +12,7 @@ from epsysex.tar import member_payloads
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import config as C
+from ko_bridge import ep133
 from ko_bridge import library as L
 from ko_bridge import server as srv
 from ko_bridge.ep133 import EP133
@@ -380,6 +381,22 @@ def test_an_interrupted_backup_has_no_manifest(virtual_device, isolated, operati
         srv.rebuild_library()
     with pytest.raises(ToolError, match="is not a complete backup"):
         srv.rebuild_library(str(root))
+
+
+def test_a_backup_without_its_manifest_never_gets_its_final_name(virtual_device, isolated, monkeypatch):
+    save = ep133.save_json
+
+    def full_disk(path, data):
+        if Path(path).name == "manifest.json":
+            raise OSError("no space left on device")
+        return save(path, data)
+    monkeypatch.setattr(ep133, "save_json", full_disk)
+    with pytest.raises(ToolError, match="no space left"):
+        srv.backup_device(wait=True)
+    root, = [p for p in (isolated / "backups").iterdir() if p.name != "checkpoints"]
+    assert root.name.endswith(".partial") and (root / "ep133-backup.pak").is_file(), "everything else is in it"
+    with pytest.raises(ToolError, match="no complete backup"):
+        srv.rebuild_library()
 
 
 def test_the_library_is_rebuilt_from_the_newest_complete_backup(virtual_device, isolated):
