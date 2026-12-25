@@ -284,6 +284,10 @@ def test_the_players_warning_and_the_changed_setting_are_passed_on(virtual_devic
     assert r["warning"].startswith("the hook failed; the device fired notes only at START")
     assert 'midi_clock is now recorded as "in" (it was "unknown")' in r["config_changed"] and C.Config.load().midi_clock == "in"
     assert "config_changed" not in srv.play_pattern(bars=1, wait=True)
+    srv.set_config(midi_clock="unknown")
+    play.notes, play.result = 3, {}
+    assert 'midi_clock is now recorded as "in" (it was "unknown")' in srv.render_song(1, wait=True)["config_changed"] and C.Config.load().midi_clock == "in"
+    assert "config_changed" not in srv.render_song(1, wait=True)
     monkeypatch.setattr(srv.player, "play_notes", lambda *a, **k: {"sent": [], "warning": "audio level constant"})
     assert srv.play_notes([{"time_s": 0, "note": 60}], wait=True)["warning"] == "audio level constant"
 

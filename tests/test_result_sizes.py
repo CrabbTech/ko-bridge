@@ -14,6 +14,7 @@ from ko_bridge import config as C
 from ko_bridge import embeddings as EMB
 from ko_bridge import gemini_producer as GP
 from ko_bridge import library as L
+from ko_bridge import listening
 from ko_bridge import server as srv
 from ko_bridge.audio import Recording
 
@@ -105,6 +106,8 @@ def large(virtual_device, tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "Midi", FakeMidi)
     monkeypatch.setattr(srv, "SETTLE_SECONDS", 0.0)
     monkeypatch.setattr(GP, "_get_client", lambda *a, **k: FakeClient(gapped(24)))
+    monkeypatch.setenv("GEMINI_API_KEY", "a-made-up-key")
+    monkeypatch.setattr(listening, "ask", lambda *a, **k: {"answer": "a felt chord " * 600, "usable": True, "usd": 0.002, "seconds": 2.0})        # 2,048 tokens of it
     monkeypatch.setattr(EMB.Embedder, "_send", lambda self, batch: [EMB.normalize(np.ones(DIM)) for _ in batch])
     return virtual_device
 
@@ -125,6 +128,7 @@ def calls(tmp_path) -> dict[str, dict]:
         "get_status": {}, "get_guide": {}, "search_manual": {"query": "chop"}, "human_steps": {"topic": "midi_clock_in"}, "set_config": {"default_bpm": 240},
         "list_sounds": {}, "describe_sound": {"slot": 1}, "audition_sound": {"slot": 1}, "describe_project": {"project": 1}, "list_checkpoints": {},
         "list_takes": {}, "get_take": {"take_id": "pattern-000"}, "measure_take": {"take_id": "pattern-000"}, "critique_take": {"take_id": "pattern-000", "use_gemini": False},
+        "listen": {"sound": "pattern-000", "question": "what plays?"},
         "library_status": {}, "search_sounds": {"query": "felt"}, "find_similar_sounds": {"like": "1"}, "vibe_distance": {"take_id": "pattern-000", "references": ["dusty", "1"]},
         "list_labels": {}, "describe_library_sound": {"sound": "1"}, "tag_sound": {"sound": "1", "add": ["dusty"]}, "list_jobs": {}, "job_status": {"job_id": "job-059"},
         "cancel_job": {"job_id": "job-058"}, "import_sounds": {"paths": [str(folder)]}, "extract_sounds": {"wav_path": hits}, "generate_sounds": {"brief": "a felt chord", "kind": "notes", "wait": True},
@@ -155,6 +159,7 @@ def test_every_tool_answers_in_less_than_20000_characters(large, calls):
     assert set(calls) == anyio.run(names)
     results = _ask(*calls.items())
     assert [(name, r.content[0].text) for name, r in results if r.is_error] == []
+    assert [name for name, r in results if r.structured_content is None] == [], "also without an output schema in the list"
     sizes = {name: _size(r) for name, r in results}
     print("\n" + ", ".join(f"{name} {n}" for name, n in sorted(sizes.items(), key=lambda kv: -kv[1])))
     assert {name: n for name, n in sizes.items() if n >= LIMIT} == {}

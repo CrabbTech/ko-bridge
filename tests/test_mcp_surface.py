@@ -6,6 +6,7 @@ import os
 import anyio
 import pytest
 from mcp import Client
+from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import config as C
@@ -27,7 +28,7 @@ TOOLS = {
     # nothing but the bridge's own caches is written
     "reads": {"get_status", "get_guide", "human_steps", "list_sounds", "describe_sound", "describe_project", "list_checkpoints", "list_takes",
               "get_take", "measure_take", "library_status", "search_sounds", "find_similar_sounds", "vibe_distance", "list_labels",
-              "search_manual", "describe_library_sound", "critique_take", "job_status", "list_jobs"},
+              "search_manual", "describe_library_sound", "critique_take", "listen", "job_status", "list_jobs"},
     # it writes, and nothing that was there is gone afterwards; play_pattern and render_song put back what they change for the play
     "adds": {"upload_sounds", "backup_device", "import_sounds", "extract_sounds", "generate_sounds", "audition_sound", "play_notes", "play_pattern",
              "render_song", "record_audio", "cancel_job"},
@@ -37,7 +38,7 @@ TOOLS = {
     "replaces": {"write_project", "assign_pads", "write_pattern", "restore_checkpoint", "upload_sound", "load_sound", "chop_sample", "delete_sound", "forget_sound",
                  "rebuild_library", "sync_library"},
 }
-ASKS_GOOGLE = {"generate_sounds", "critique_take", "search_sounds", "find_similar_sounds", "vibe_distance"}     # can send text or audio there
+ASKS_GOOGLE = {"generate_sounds", "critique_take", "listen", "search_sounds", "find_similar_sounds", "vibe_distance"}     # can send text or audio there
 
 
 def _tools():
@@ -76,6 +77,25 @@ def test_tool_list_is_typed_and_cached():
     assert set(tools["human_steps"].input_schema["properties"]["topic"]["enum"]) == set(knowledge.HUMAN_STEPS)
 
 
+def test_leaving_out_the_output_schemas_changes_no_result(monkeypatch):
+    """The list says nothing about results; the results themselves, text and structured content, are what they are with the schemas."""
+    calls = [("get_guide", {"topic": "human"}), ("set_config", {"default_bpm": 96}), ("list_takes", {}), ("list_jobs", {}), ("list_labels", {})]
+
+    async def go():
+        async with Client(srv._server) as c:
+            listed = (await c.list_tools()).tools
+            return listed, [await c.call_tool(name, args) for name, args in calls]
+    C.write_json(C.file_path("takes", "pattern-1.json"), {"take_id": "pattern-1", "kind": "pattern"})
+    slim, results = anyio.run(go)
+    monkeypatch.setattr(srv._Server, "list_tools", MCPServer.list_tools)
+    full, as_before = anyio.run(go)
+    assert all(t.output_schema for t in full) and not any("output_schema" in t.model_fields_set for t in slim), "left out, not sent as null"
+    assert [r.content for r in results] == [r.content for r in as_before] and [r.structured_content for r in results] == [r.structured_content for r in as_before]
+    guide, config, *_ = results
+    assert guide.structured_content == {"result": guide.content[0].text} and config.structured_content == json.loads(config.content[0].text)
+    assert config.content[0].text == json.dumps(config.structured_content, indent=2), "the same JSON, byte for byte"
+
+
 def test_guides_and_human_steps_over_mcp():
     async def go():
         async with Client(srv._server) as c:
@@ -86,6 +106,15 @@ def test_guides_and_human_steps_over_mcp():
             r = await c.call_tool("describe_project", {"project": 10})   # the schema refuses 10 before any device I/O
             assert r.is_error and "9" in r.content[0].text
     anyio.run(go)
+
+
+@pytest.mark.parametrize("tool, args", [("upload_sound", {"wav_path": "x.wav"}), ("upload_sounds", {"wav_paths": ["x.wav"]})])
+def test_a_peak_above_full_scale_is_refused_by_both_uploads(tool, args):
+    async def go():
+        async with Client(srv._server) as c:
+            return await c.call_tool(tool, {**args, "normalize_dbfs": 0.5})
+    r = anyio.run(go)
+    assert r.is_error and "less than or equal to 0" in r.content[0].text
 
 
 def test_set_config_round_trip():

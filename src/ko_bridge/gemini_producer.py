@@ -5,7 +5,8 @@
   `sampling.generate_sounds` cuts library sounds from it. Nothing stands in for it: without a key, without the `gemini`
   extra, or on a failed request it raises, because the library rule is real samples only (no synthesized audio, ever).
 - `critique_take_with_gemini`: the recorded take WAV plus a 4-band DSP report sent to `gemini-3.1-pro-preview` for a
-  structured critique; without a key the measurements come back alone, labelled (`model` = "dsp-spectral-critic").
+  structured critique, held to the daily limit and counted in the ledger as well; without a key the measurements come back alone,
+  labelled (`model` = "dsp-spectral-critic").
 
 GEMINI_API_KEY comes from the environment: `config.load_secrets` fills it from ~/Music/ko-bridge/secrets.env at server
 start, and `_api_key` calls it again so scripts and tests find the key too. A failed cloud
@@ -29,6 +30,11 @@ from . import config as C
 from .project import Group, PadLabel
 
 GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
+GEMINI_PRO_RATES = (2.0, 12.0)       # US dollars per million tokens in and out, as the sibling project read them on Google's pricing page on 2026-12-22
+AUDIO_TOKENS_PER_SECOND = 32         # with CRITIQUE_TOKENS_OUT, what a critique is taken to cost where Google does not say
+CRITIQUE_TOKENS_OUT = 1500
+CRITIQUE_BELIEVE_IT = ("One model's opinion, to set beside the measurements in dsp. How well this one hears was not measured; three others were often "
+                       "wrong in confident sentences: get_guide(\"listening\").")
 # Lyria 4 as observed on 2026-12-24 with google-genai 2.31.0: it needs API version v1beta, returns 48 kHz stereo 16-bit WAV (response_format)
 # in 16 to 19 s, and decides the length itself (38 to 89 s came back; length can only be asked for in the prompt). It sings unless the
 # prompt says not to, and its own description of a piece is not evidence of what the audio holds.
@@ -137,36 +143,62 @@ def _refusal_code(e: Exception) -> str | None:
     return code if isinstance(code, str) and code else None
 
 
-def _refusal_message(code: str, e: Exception) -> str:
+def _refusal_message(code: str, e: Exception, edit: bool = False, reference: bool = False) -> str:
     text = (f"Google refused the prompt (400, code {code!r}: {e.body.get('error', e.body).get('message', 'no message')}). "
             "Refused requests are not billed, according to Google's pricing page.")
-    if code == "recitation":
+    if code == "recitation" and edit:
+        text += (" Most requests for one part of a piece have been refused this way (15 of 20 on 2026-12-24) and no rule was found: other words are a new "
+                 "try (verbatim=True sends yours; naming the instruments to take away was accepted twice and refused once). Requests for the drums of a "
+                 "piece alone have been refused in every wording tried: generate drums on their own, as a new piece.")
+    elif code == "recitation" and reference:
+        text += " A solo drum break in the style of a reference has been refused this way: generate drums on their own, without a reference."
+    elif code == "prohibited_content" and reference:
+        text += " The reference clip must be purely instrumental: one in which a voice is detected is refused."
+    elif code == "recitation":
         text += (" Requests for isolated single hits of common instruments (kick, silence, snare, silence, ...) have been refused this way; "
                  "asking for a sparse solo performance works.")
     return text
 
 
-def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 300.0, client=None, purpose: str = "music") -> dict[str, Any]:
+def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 300.0, client=None, purpose: str = "music",
+                  previous_interaction_id: str | None = None, reference: str | None = None) -> dict[str, Any]:
     """Send `prompt` to Lyria exactly as given and return the decoded piece: `audio` (float32 frames x channels), `samplerate`, `mime_type`,
     `interaction_id`, `text` (the model's own description), `model` and `cost_usd`.
 
+    With `previous_interaction_id` the prompt edits that earlier piece (`edit_of` in the result and the ledger). With `reference`, the path
+    of a WAV or MP3, the clip is uploaded to Google first and sent beside the prompt (`reference`, its base name, likewise). Not both.
+
     One paid request. config.check_spend_limit runs before it and config.record_spend after it: the price when Google answered with an
-    interaction (also an unusable one) or when the wait timed out, because either may be billed; 0 for a refusal or an HTTP error. Raises
-    GeminiUnavailable (no key or no package), SpendLimitReached, LyriaRefused (the prompt was refused) or LyriaError (any other failure, a
-    status other than completed, no audio, undecodable audio)."""
+    interaction (also an unusable one) or when the wait timed out, because either may be billed; 0 for a refusal, an HTTP error
+    or an upload that failed. Raises GeminiUnavailable (no key or no package), SpendLimitReached, LyriaRefused (the prompt was refused) or
+    LyriaError (any other failure, a status other than completed, no audio, undecodable audio)."""
+    if previous_interaction_id and reference:
+        raise ValueError("an edit of an earlier piece and a reference clip cannot be combined in one request: that has not been tried")
     client = client or _get_client(api_key, api_version=LYRIA_API_VERSION, timeout_s=timeout_s)
     C.check_spend_limit(LYRIA_PRICE_USD)
+    made_from = {**({"edit_of": previous_interaction_id} if previous_interaction_id else {}),
+                 **({"reference": os.path.basename(reference)} if reference else {})}
 
     def spent(usd: float, **detail) -> None:
-        C.record_spend("lyria", LYRIA_MODEL, usd, {"for": purpose, **detail})
+        C.record_spend("lyria", LYRIA_MODEL, usd, {"for": purpose, **made_from, **detail})
 
+    request: dict[str, Any] = {"model": LYRIA_MODEL, "input": prompt, "response_format": {"type": "audio", "mime_type": "audio/wav"}}
+    if previous_interaction_id:
+        request["previous_interaction_id"] = previous_interaction_id
+    if reference:
+        try:
+            clip = client.files.upload(file=reference)
+        except Exception as e:   # no music was asked for yet, so not even a timeout can be billed
+            spent(0.0, failed=type(e).__name__)
+            raise LyriaError(_scrub(f"the reference clip could not be uploaded, and no music was asked for: {type(e).__name__}: {e}", api_key)) from e
+        request["input"] = [{"type": "text", "text": prompt}, {"type": "audio", "uri": clip.uri, "mime_type": clip.mime_type}]
     try:
-        interaction = client.interactions.create(model=LYRIA_MODEL, input=prompt, response_format={"type": "audio", "mime_type": "audio/wav"})
+        interaction = client.interactions.create(**request)
     except Exception as e:   # the SDK's own errors (status errors, timeouts): report them, never substitute audio
         code = _refusal_code(e)
         if code:
             spent(0.0, refused=code)
-            raise LyriaRefused(_scrub(_refusal_message(code, e), api_key), code) from e
+            raise LyriaRefused(_scrub(_refusal_message(code, e, edit=bool(previous_interaction_id), reference=bool(reference)), api_key), code) from e
         spent(LYRIA_PRICE_USD if "timeout" in type(e).__name__.lower() else 0.0, failed=type(e).__name__)
         raise LyriaError(_scrub(f"Lyria request failed: {type(e).__name__}: {e}", api_key)) from e
     interaction_id = getattr(interaction, "id", None)
@@ -188,7 +220,7 @@ def request_lyria(prompt: str, api_key: str | None = None, timeout_s: float = 30
     if not len(data):
         raise LyriaError(f"Lyria returned an empty audio file (interaction {interaction_id or '?'})")
     return {"audio": data, "samplerate": int(sr), "mime_type": mime_type, "interaction_id": interaction_id, "text": text,
-            "model": LYRIA_MODEL, "cost_usd": LYRIA_PRICE_USD}
+            "model": LYRIA_MODEL, "cost_usd": LYRIA_PRICE_USD, **made_from}
 
 
 def generate_lyria_stem(
@@ -279,6 +311,16 @@ def _first_bars(data: np.ndarray, sr: int, loop_s: float) -> tuple[np.ndarray, f
 
 # --------------------------------------------------------------------------- 2. Multimodal Audio Critic
 
+def _critique_cost(usage, audio_seconds: float) -> tuple[float, bool]:
+    """US dollars for a critique, and whether that is Google's token count rather than an estimate from the length of the audio."""
+    into = getattr(usage, "prompt_token_count", None)
+    out = (getattr(usage, "candidates_token_count", None) or 0) + (getattr(usage, "thoughts_token_count", None) or 0)
+    counted = into is not None
+    if not counted:
+        into, out = audio_seconds * AUDIO_TOKENS_PER_SECOND, CRITIQUE_TOKENS_OUT
+    return round((into * GEMINI_PRO_RATES[0] + out * GEMINI_PRO_RATES[1]) / 1e6, 6), counted
+
+
 def critique_take_with_gemini(
     wav_path: str,
     grade_report: dict[str, Any] | None = None,
@@ -287,7 +329,8 @@ def critique_take_with_gemini(
     use_gemini: bool = True,
 ) -> dict[str, Any]:
     """Critique a recorded EP-133 take: a 4-band DSP report, plus `gemini-3.1-pro-preview` listening to the WAV when a
-    key is configured and `use_gemini` is set (the recording leaves the machine; a failed request raises). Without a key
+    key is configured and `use_gemini` is set (the recording leaves the machine; a failed request raises). The daily limit is
+    checked before the request and its cost recorded after it, also for an answer that cannot be used. Without a key
     the report comes back alone, with model DSP_CRITIC and a note that no model listened."""
     path = os.path.expanduser(wav_path)
     if not os.path.isfile(path):
@@ -311,21 +354,33 @@ def critique_take_with_gemini(
             "Critique the pocket/groove, chop transitions, and 4-band spectral balance (sub, low-mid mud, presence, air), "
             "and return concrete parameter adjustments for the next pass."
         )
-        resp = client.models.generate_content(
-            model=GEMINI_PRO_MODEL,
-            contents=[
-                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                prompt_text,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=GeminiAudioCritique,
-                temperature=0.3,
-            ),
-        )
+        seconds = len(audio) / sr
+        estimate, _ = _critique_cost(None, seconds)
+        C.check_spend_limit(estimate)
+        detail = {"take": os.path.basename(path), "seconds": round(seconds, 2)}
+        try:
+            resp = client.models.generate_content(
+                model=GEMINI_PRO_MODEL,
+                contents=[
+                    types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                    prompt_text,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=GeminiAudioCritique,
+                    temperature=0.3,
+                ),
+            )
+        except Exception as e:   # as in request_lyria: only a wait that timed out may be billed
+            C.record_spend("critique", GEMINI_PRO_MODEL, estimate if "timeout" in type(e).__name__.lower() else 0.0, {**detail, "failed": type(e).__name__})
+            raise
+        usd, counted = _critique_cost(getattr(resp, "usage_metadata", None), seconds)
+        C.record_spend("critique", GEMINI_PRO_MODEL, usd, {**detail, **({} if counted else {"estimated": True})})
         if not resp.text:
             raise RuntimeError(f"{GEMINI_PRO_MODEL} returned no text for the critique; nothing was substituted")
         critique = GeminiAudioCritique.model_validate_json(resp.text)
-        return {"model": GEMINI_PRO_MODEL, "dsp": dsp_summary, "critique": critique.model_dump()}
+        return {"model": GEMINI_PRO_MODEL, "dsp": dsp_summary, "critique": critique.model_dump(), "believe_it": CRITIQUE_BELIEVE_IT, "cost_usd": usd,
+                **({} if counted else {"cost_note": f"estimated, because Google gave no token counts: {AUDIO_TOKENS_PER_SECOND} tokens in per second of audio "
+                                                    f"and {CRITIQUE_TOKENS_OUT:,} out"})}
 
     return {"model": DSP_CRITIC, "note": no_model_note(use_gemini), "dsp": dsp_summary}

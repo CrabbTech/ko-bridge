@@ -7,7 +7,7 @@ import unicodedata
 
 from . import config as C
 from . import gemini_producer as GP
-from . import sampling
+from . import listening, sampling
 
 REFERENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docs", "reference")
 MANUAL_FILE = "ep-133-guide.txt"
@@ -29,9 +29,10 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    from 600 up. Do not assume that a slot from 600 up is free: the result lists the first free ones.
 3. Nothing fits? generate_sounds(brief="...", kind="notes") makes any sound you can describe, about $0.10 a request, and
    files the cuts in the library: get_guide("sampling"). extract_sounds cuts a recording the human has into single sounds.
-4. load_sound(id) puts a library sound into a free slot of the device and reads it back; upload_sound does it for any WAV.
+4. load_sound(id) puts a library sound into a free slot of the device and reads it back, and with assign= onto a pad as well.
+   It also takes a take or a WAV, whole or a stretch of it (start_s, seconds). upload_sound takes any WAV.
 5. describe_project(n): what project n holds. Use one the human calls expendable (get_status: scratch_project); else ask.
-6. assign_pads(n, pads) puts slots on pads, write_pattern(n, pattern) writes one group's pattern, and write_project(n, spec)
+6. assign_pads(n, pads) puts slots on pads (with keep_unset=True it changes single fields), write_pattern(n, pattern) writes one group's pattern, and write_project(n, spec)
    writes everything in one go: pads, patterns, fader lanes, scenes, song, BPM, effects. get_guide("project") has the format.
    Each is a write of about 13 s, so for more than one change use write_project.
 7. Play it. play_notes plays pads live and records them (3.5 ms from note to sound). play_pattern(bpm=..., bars=4, scene=1)
@@ -39,8 +40,8 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    scene= it plays the scene under the scene cursor.
    render_song(n) records the whole song, scene by scene, into one WAV with nobody at the device. record_audio records
    what the human plays. Apart from the clock setting nobody has to arm or time anything at the device.
-8. Judge it. measure_take has the numbers, critique_take the spectral balance and, with a key, a model's opinion. The
-   human's ears outrank both: give them the WAV path of the take, or play it to them, and ask.
+8. Judge it. measure_take has the numbers, critique_take the spectral balance and, with a key, a model's opinion; listen asks a
+   model what it hears (get_guide("listening") says how far to believe it). The human's ears outrank them all: give them the WAV path of the take, or play it to them, and ask.
 
 Rules of thumb, measured on the device:
 - Put every event on a multiple of 4 ticks (a 16th step is 24). The Mac's clock ticks 24 times a beat, once every 4 ticks,
@@ -53,11 +54,13 @@ Rules of thumb, measured on the device:
   expected_events in the result.
 
 What costs money (all of it needs GEMINI_API_KEY; get_status says whether it is set):
-- generate_sounds: about ${GP.LYRIA_PRICE_USD:.2f} a request. This is what the daily limit covers; get_status shows today's spend and the limit.
+- generate_sounds: about ${GP.LYRIA_PRICE_USD:.2f} a request.
+- listen: a fraction of a cent to about a cent, by the length of the audio and the model.
+- critique_take sends the recording to Google with every call; a few cents, by its length. With use_gemini=False it only
+  measures and sends nothing.
+  The daily limit covers these three together; get_status shows today's spend and the limit.
 - search_sounds(semantic=True), find_similar_sounds and vibe_distance send what has no stored vector to Google: a fraction of
   a cent for words or a short sound, about a cent for a minute of audio. Not counted in the limit.
-- critique_take sends the recording to Google with every call; billed by its length, not counted in the limit. With
-  use_gemini=False it only measures and sends nothing.
 
 What the bridge protects, and what it does not:
 - Every project write saves the slot as a checkpoint first and is read back; when that differs, the previous archive is put
@@ -82,10 +85,28 @@ Transport: USB MIDI (ports "EP-133") carries notes, clock and the SysEx file pro
 stereo main mix, 48 kHz on the Mac's side and 46,875 Hz inside the device. It does not appear as a disk.
 Pads: notes 36-83 play the 48 pads of the ACTIVE project: group A 36-47, B 48-59, C 60-71, D 72-83; inside a group the
 keypad order is . 0 enter 1 2 3 4 5 6 7 8 9. By default the device receives on all channels and sends on channel 1.
+Velocity 127 against 40 was 9.4 dB louder (2026-12-24).
+A pad with a MIDI channel of its own (midi_channel in assign_pads) plays any note sent on that channel, chromatically from its
+root: with the root left at the pad's own note 36, notes 29 to 60 sounded -7 to +24 semitones, within 2 cents (channel 2, play mode key,
+2026-12-24). A note far above the root is shorter, because the sample plays faster. What happens when the pad's channel is also
+the device's own has not been tried.
+Live controls (`controls` in play_notes, by time_s, and play_pattern, by step; measured 2026-12-24):
+- bend, vibrato and sustain act only on a pad with a MIDI channel of its own, on that channel. On a pad's ordinary note they did
+  nothing. bend 1 is two semitones up, -1 two down; vibrato 1 swings 115 cents from peak to peak; sustain holds a note until it
+  is set to 0. Whether bend and sustain act in the device's own keys mode has not been tried.
+- fx_x and fx_y are the active effect's two knobs and move at once; a group hears them as far as its fx fader sends it into the
+  effect. The filter is open at X 0.5: below it is a low-pass, above it a high-pass; as a low-pass it was brighter with a higher Y.
+  With the other effects nothing was measured; write_project's fx has the names of their knobs. The knobs were tried on channel 1
+  only, which is where they go unless you say otherwise.
+- The device stores every knob move in the project, in steps of 1/127. So the tools save the project first, send both knobs back
+  afterwards (keep_effect=True leaves them), and the result's `effect` has the checkpoint that restores them exactly.
+- A control in play_pattern goes out right after the clock of its step (6 clocks a step): place it a little before the hit it
+  should shape. At the end bend, vibrato and sustain are back at rest. panic leaves the effect alone.
 Latency (2026-10-16): note to audio 3.5 ms, with 0.3 ms of jitter. Pattern hits under the Mac's clock: within about 4 ms of
 the grid, jitter 0.4 ms.
 Pitch: an event's note is relative to the pad's root note; note = root is the sample's own pitch. assign_pads and
 write_project set the root to the pad's own note unless told otherwise. A 26,250 Hz sample plays at the right pitch.
+Fine pitch: a pad's `cents` tunes it on top of `pitch` (50 gave +50.4 cents, 2026-12-24).
 Fader lanes: level pitch time lowpass highpass fx attack release pan tune velocity modulation. A value holds until the next
 one, and the change is a slide: not complete after 60 ms, complete after 200 (2026-10-16). The group's fx fader is its send
 into the one master effect: at 0 the group has none of it. The output compressor's drive adds level: 0.45 clipped, 0.22 did
@@ -94,13 +115,18 @@ Time: 96 ticks a beat. The device sets a time signature per scene, but the bridg
 (384 ticks), the grading and the number of clocks sent. Results point out a scene that is not in 4/4.
 A project archive holds 48 pad records, up to 99 patterns a group (at most 255 events and lane points each), up to 99 scenes,
 the song, and settings (BPM, faders, effect, compressor, sidechain). A written archive replaces the slot's files; only the
-active project always has a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24). The bridge
+active project always has a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24). The device may
+list the files in another order than they were sent (`same_files` in a result), which is no difference. The bridge
 compiles your spec over the current archive, so what you do not name stays as it is. restore_checkpoint puts a slot back exactly:
 if it is the active project, the device is switched to another one for the write and back.
 Speed: sound upload about 24 KB/s (a 2 s mono sound 8 s, twelve of them 3 minutes with verification), project write about
 11 KB/s and 2 s, reads 25-29 KB/s, a full backup of 52 MB of sounds 29 minutes.
 Settling: when a pad was hit 3 s after a project switch, the USB audio once stuck on a constant buzz. The bridge's own playing
 tools therefore wait until 6 s after the last file traffic, and a take carries a warning when it caught such a buzz.
+What play_pattern does: it sends MIDI START, then clock at `bpm` for `bars` bars, then STOP. The result has the take (the USB audio),
+how many notes the device sent and the grade; without `scene`, `graded_scene` says which scene was graded. With `scene` the cursor
+is moved back also when the play fails or is cancelled; the two writes change nothing else, and there are none when the cursor is
+there already.
 Which scene plays on the Mac's START: the one under the scene cursor (measured 2026-12-24, four plays out of four; an
 observation of 2026-10-16 that it played scene 1 is not what the device does now).
 On internal clock (setting 100) the device ignores the Mac's START and clock.
@@ -113,7 +139,7 @@ PROJECT_FORMAT = """write_project spec (JSON; every part is optional, and what i
 {
  "bpm": 120,
  "pads": [ {"group": "C", "pad": ".", "slot": 600, "trim_start": 0, "trim_end": null, "release": 255, "play_mode": "oneshot",
-            "root_note": null, "amplitude": 100, "pitch": 0, "pan": 0, "attack": 0, "time_mode": "off", "choke": true} ],
+            "root_note": null, "amplitude": 100, "pitch": 0, "cents": 0, "pan": 0, "attack": 0, "time_mode": "off", "choke": true} ],
  "patterns": [ {"group": "C", "number": 1, "bars": 4,
                 "events": [ {"pad": ".", "step": 0, "velocity": 120}, {"pad": "0", "step": 8, "velocity": 100, "semitones": 3} ],
                 "lanes": [ {"parameter": "lowpass", "points": [ {"step": 0, "value": 1.0}, {"step": 15.5, "value": 0.4} ]} ]} ],
@@ -123,19 +149,34 @@ PROJECT_FORMAT = """write_project spec (JSON; every part is optional, and what i
  "fx": {"type": "reverb", "x": 0.4, "y": 0.5, "output_compressor_drive": 0.2, "output_compressor_speed": 0.5,
         "sidechain_sources": [ {"group": "A", "pad": "1"} ], "sidechain_destinations": ["B"], "sidechain_length": 0.3, "sidechain_shape": 0.5}
 }
+How it is written: the spec is compiled over the slot's current archive, so pads, patterns and members it does not name survive. The
+slot is checkpointed, written, read back and compared byte for byte, then reloaded so that the device plays it (about 13 s for a
+60 KB project). `changes` in the result lists what the write did to the slot; describe_project shows what it holds then. The active
+project always has all 48 pad files: `left_in_place` names those the write did not hold.
 Reading back: describe_project shows all of this, `patterns` and `pads` in its call give the full records.
 Position: step counts 16ths from the pattern's start (24 ticks each, fractions allowed); tick is the alternative (96 a beat, 384 a bar).
+Events and lane points lie before the pattern's end.
 A pattern holds at most 255 events and lane points together. An event's duration (ticks, at most 384) is heard only when the
 pad's play_mode is "key" or "legato"; give the pad a release below 255 then.
-Pads: the record is written whole, so a field you leave out gets its default, not the value the pad had. trim_start is the
+Pads: the record is written whole, so a field you leave out gets its default, not the value the pad had. To change single fields
+use assign_pads with keep_unset=True: `slot` may then be left out too, and all else in the pad's record stays. A pad without a sound yet
+gets the defaults, and with another slot and no trim given the trim becomes the whole new sample. `changes.pad_fields` lists what changed,
+before and after. pitch (-12 to 12 semitones) and cents (-99 to 99) add up; describe_project shows the nearest
+semitone and the cents from there. trim_start is the
 first frame and trim_end the LENGTH in frames, both at the sample's own rate; trim_end null means all that follows trim_start.
 "choke": true puts the pad in the one mute group, where each hit cuts off the last. chop_sample fills in 12 pads this way.
+Chopping: chop_sample puts the slices on the pads of `group` in the order 1-9, 0, ".", "enter". mode "hybrid": pads 1-8 are eighths of the
+loop, moved to the nearest attack, 9, 0 and "." its strongest other attacks, "enter" its end played backwards; "equal": equal parts;
+"transients": the strongest attacks. target_bpm with source_bpm, or screw_semitones, changes speed and pitch together. The audio goes into
+one sample slot, and each pad plays its part of it by trim, with choke; shared_slot=False uploads every slice into a slot of its own.
+Audio longer than the device takes (20 s in stereo, 40 s in mono) is refused.
 Melody on any sound: give an event "semitones" (from the sample's own pitch), "concert" (the note it should sound at, such as
 "E3", worked out from the pitch the library measured; search_sounds shows each sound's pitch) or "note" (the raw byte; the
-pad's root is the sample's own pitch). The same works for a chord sample: an Em7 at semitones -5 is Bm7.
+pad's root is the sample's own pitch), one of them. For concert notes a pad in the same spec also gets the cents that bring its sample
+onto the nearest semitone, unless you give it cents; `changes.concert_tuning` says what was done. The same works for a chord sample: an Em7 at semitones -5 is Bm7.
 Effects: one master effect; x and y are its two knobs; how much of it a group gets is the group's "fx" fader. "type" left out
-means "off". The sidechain stays as it is in the slot unless you give sources or destinations, which replace it whole, or
-"clear_sidechain": true.
+keeps the effect the slot has, "off" switches it off. The sidechain's routing stays as it is in the slot unless you give sources or
+destinations, which replace it whole, or "clear_sidechain": true; its length and shape can be given alone.
 Arrangements: "scenes": [ {"patterns": {"A": 1, "B": 1}}, {"patterns": {"A": 2}} ] writes scenes 1..N and removes any beyond N
 (a group left out keeps its current pattern; a pattern that does not exist becomes an empty one). "song": [1, 2, 1] is the
 order the device's own song mode plays and render_song records. "current_scene" moves the scene cursor.
@@ -144,6 +185,10 @@ it back afterwards, however the play ends. write_pattern puts its pattern into s
 wherever the cursor is.
 A spec does not remove a pattern: to silence one, write it without events or point the scenes at another. restore_checkpoint
 goes back to a state without it.
+Going back: restore_checkpoint without a name takes the slot to what it held before the last write that was asked for (write_project,
+assign_pads, write_pattern, chop_sample). If the slot is the active project, the device, switched away for the write and back, then adds a
+file for every pad the checkpoint has none for; otherwise the active project is left alone. The result says which checkpoint was
+restored and, in `note`, what the slot holds and which project is active; `changed` is false when the slot was exactly that already.
 BPM and fader_bases need a slot that has settings; for an empty slot they are taken from a backup or checkpoint of another
 project that has them. If there is none the write says so; backup_device(sounds=False) saves all nine projects in seconds."""
 
@@ -174,7 +219,9 @@ LIBRARY = """Finding sounds: three views of the same library, each right for a d
    shares, flatness (tonal or noisy), pitch with its confidence. Labels come from the sound's name when it says something
    ("closed hat mid", label_source "name"), from the request for generated sounds ("brief"), and from the measurements
    otherwise ("guessed"). This is the ground truth for what a number answers: filter by labels, length, pitch_class, bank and
-   on_device, and read attack_ms, decay_ms and centroid_hz in the rows. Pitches are measured, not read from the device's
+   on_device, and read attack_ms, decay_ms and centroid_hz in the rows. A label is a category (such as kick, snare, hat_closed, hat_open,
+   bass, reese, chord, pad, vocal, fx), a descriptor (such as short, long, punchy, bright, dark, tonal, noisy, stereo) or a bank
+   (bank:kick to bank:melodic); list_labels shows every one with counts. Pitches are measured, not read from the device's
    root note, and can be a semitone off on low subs: say which slot you chose and why.
 2. Meaning (search_sounds with semantic=True). A sound can be found this way once it has a vector (gemini-embedding-2, text
    and audio in one space); not every sound has one, and get_status says how many lack it. A query in words ("a dusty boom bap
@@ -188,26 +235,65 @@ LIBRARY = """Finding sounds: three views of the same library, each right for a d
    that has a vector costs nothing as the example; anything else is sent to Google now (about $0.00016 per audio second).
 
 Growing the library. generate_sounds makes sounds from a description (get_guide("sampling")). extract_sounds cuts a recording
-into single sounds: hits (transient one-shots), notes (held pitched notes with silence between), phrases, events (struck sounds
-that ring into each other), windows (of continuous material). import_sounds takes finished WAVs as they are. Each becomes a
-library record with measured features, ready for search_sounds and load_sound. Use sounds this way and let a pattern place
+(a sampled loop, a field recording, the piece of a generate_sounds result) into single sounds: hits (transient one-shots: drum hits,
+stabs), notes (held pitched notes with silence between), phrases (passages with silence between), events (sounds that ring into each
+other, such as struck chords), windows (of continuous material). Of hits, notes and phrases that are alike only one is kept.
+centroid_min_hz and centroid_max_hz keep only sounds of a brightness: kicks lie under 200 Hz, snares at 800-4000, shouts at 500-3000.
+import_sounds takes finished WAVs as they are. Each becomes a library record with measured features, ready for search_sounds and load_sound. Use sounds this way and let a pattern place
 every hit: a loop that is only played back brings its own tempo and timing into the track, and then the rhythms do not line up.
 
 Vectors are made by a script that the human runs, because it spends money (cents): `uv run python scripts/embed_sounds.py`.
 Every result that uses them carries `index`: when it says missing or stale, tell the human what `action` says. Until then
 search_sounds(semantic=True) answers by words when there are no vectors at all (`mode` says "words"), and otherwise from the
-vectors that exist. Without GEMINI_API_KEY it answers by words too; find_similar_sounds and vibe_distance then give an error
-for anything that has no stored vector.
+vectors that exist. Without GEMINI_API_KEY it answers by words too, and `index` and `note` say what is missing;
+find_similar_sounds and vibe_distance then give an error for anything that has no stored vector.
 
 Judging a render: critique_take gives the measured 4-band balance and, when the key is set, a listening critique by a model;
-measure_take the timing against the grid; vibe_distance the character: distance (1 - cosine) of a take, per song position when
-it is a song, to references you choose, in words ("1990s Bristol trip hop, dusty and slow") or as audio (a reference WAV, an
-earlier take). Read distances relatively: which reference is nearest, which position drifts, how the second version moved
+measure_take the timing against the grid; vibe_distance the character: distance (1 - cosine, in gemini-embedding-2's space) of a take,
+per song position when it is a song, which shows where the track drifts from the brief, to references you choose, in words
+("1990s Bristol trip hop, dusty and slow") or as audio (a reference WAV, a library sound, an earlier take). What was sent to Google for
+it is cached for repeats. Read distances relatively: which reference is nearest, which position drifts, how the second version moved
 against the first with the same references. Spectral numbers answer mix questions (dull top, thin sub); distances answer
-whether it sounds like the brief. None of them replaces listening: critique_take is the only tool that hears the audio, and it
-can be wrong, so give the human the take's WAV path (get_take) and ask."""
+whether it sounds like the brief. None of them replaces listening. critique_take and listen
+have a model hear the audio, and it can be wrong (get_guide("listening")), so give the human the take's WAV path (get_take) and ask."""
 
-GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE,
+LISTENING = f"""Asking a model that hears: listen(sound) sends a library sound, a take or a WAV or MP3 (at most 30 s of it) to one of
+Google's models and returns what it says it hears. With question= it answers that in words; without, `heard` has a description,
+the instruments, a kind (for a single sound) and whether it is pitched. `evidence` says what was sent: 16 kHz mono, so nothing above
+8 kHz and nothing about stereo can be judged from it. No answer is stored, and none changes the library.
+
+Ask when
+- you want to know what plays in a generated piece, a take or a stretch of one (start_s, seconds);
+- you want words for the character of a pitched sound;
+- the measurements leave several candidates and you need a tie-break.
+Do not ask
+- what a drum hit is that already has a name: the name is right more often. `disagrees_with_name` in a result says when the two differ;
+- whether a part can be heard in a mix, without measuring it as well (critique_take with use_gemini=False has the four bands).
+
+How far to believe it, measured on 2026-12-25. Three models got the same audio: gemini-3.8-flash, gemini-4-hydrogen (the default)
+and gemini-4-carbon.
+- 30 one-shots from the factory banks, five each of kick, snare, hat, perc, bass and melodic. The kind fitted the bank for 11, 16
+  and 14 of the 30, in that order. Kicks: 1, 1 and 0 of 5. Hats: 1, 4 and 2 of 5. Bass: 2, 3 and 5 of 5. Named kicks came back as
+  "snare" and "bass", a closed hat as "snare" and "clap". (Three of the five sounds in the kick bank had no telling name, so that
+  count is the least sure.) Every answer was a fluent, confident sentence, and the three often disagreed.
+- Eight pieces of 30 s. They told a solo bass, a solo electric piano and a full groove apart, except that the cheapest heard a drum
+  groove in the solo bass. All three heard a "deep bassline" in a piece from which the bass had been removed, where a measurement
+  shows the sustained low end gone. All three heard a bass and keys in a piece that had been asked for as a solo drum break, and
+  there a measurement agreed with them and not with the request. All three heard a guitar in what had been asked for as Rhodes
+  stabs; nobody has settled that one.
+So it is one more opinion, right more often about what plays in a piece than about what a single drum hit is, and it does not say
+when it cannot tell. Set it beside the name, the labels and the measurements, and let the human's ears decide.
+
+What it costs, by the tokens Google counted: about $0.0003, $0.0022 and $0.0028 for a one-shot and $0.0014, $0.0038 and $0.0064 for
+30 s, at rates read on {listening.PRICING_CHECKED}. The median wait for a one-shot was 2.8, 2.1 and 6.3 s. It counts toward the human's daily limit, also
+when the answer is not `usable` (cut off, or not in the form asked for); silence is not sent. The default was the best of the three
+on drums, cheaper and quicker than gemini-4-carbon, which was the best on bass (model= chooses another). The difference between
+those two is within what 30 sounds can show.
+
+critique_take is the older and narrower tool: another model hears a whole take and answers with scores and suggested changes against
+a target vibe. How well that one hears was not measured. For an open question, use listen."""
+
+GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE, "listening": LISTENING,
           "human": "Topics for human_steps: " + ", ".join(sorted(HUMAN_STEPS))}
 
 

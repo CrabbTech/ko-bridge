@@ -12,11 +12,17 @@ relying on it.
  rule                                                        | citation
  ------------------------------------------------------------+---------------------------------------------------------------
  1  a project write replaces the slot's files with the       | measured on the device 2026-12-24, thirteen writes, see the
-    archive's, and the slot reads back as the archive, byte  | tables below and S, "Addendum 2026-12-24"; S "Writes" row 5
-    for byte. Only the active project has more: a file for   |
-    each of its 48 pads, also for those the archive lacks    |
+    archive's, each byte for byte. Only the active project   | tables below and S, "Addendum 2026-12-24"; S "Writes" row 5
+    has more: a file for each of its 48 pads, also for those |
+    the archive lacks                                        |
  1b making a project active writes out its 48 pad files: the | measured 2026-12-24: slots of 6 and of 8 files read back with
     slot reads back with a file for every pad                | 53 and 55 right after they were selected
+ 1c an archive reads back with its members, directories too, | measured 2026-12-24: (pads/a/p10, settings, fx_settings) sent to
+    in the byte order of their full names, whatever order    | a slot that was not active came back as (fx_settings, pads/a/p10,
+    they were sent in: fx_settings, pads, pads/a, pads/a/p01 | settings), 7168 B both, every member the same (S, "Addendum
+    ..., patterns, patterns/a01 ..., scenes, settings        | 2026-12-24, live controls and fine pitch", fact 8). All 436
+                                                             | archives read from the device since October are in this order. The
+                                                             | thirteen writes of rule 1 were of archives that had it already
  2  a sound's PCM reads back byte for byte as written        | S:99-100, S:124
  3  file id of project P = 3000 + (P - 1) * 1000; a sound's  | FC project_fid, sound_fid; ep133.py active_project;
     is its slot number; /sounds is 1000, /projects 2000      | J roundtrip.json active_before (4000 = project 2)
@@ -70,9 +76,7 @@ relying on it.
                                                              | slot that holds a part of an archive is left as it is
  A13 a write that is cut short leaves the first part of the  | ASSUMED: never seen; the worst case for the bridge. The device
     archive and nothing else in the slot                     | may as well keep the members that did not arrive
- A14 the active project reads back as pads, patterns, scenes,| ASSUMED: this is the order of every device-made archive seen
-    settings, fx_settings, sorted by name in each            | (epsysex/tar.py, S:116); with kept pad files it was not noted
- A15 a write to the slot that was active is safe as soon as  | ASSUMED: whether the device needs time after a switch, or still
+ A14 a write to the slot that was active is safe as soon as  | ASSUMED: whether the device needs time after a switch, or still
     the switch to another project has been read back         | writes to the slot it left, was not looked at
  ------------------------------------------------------------+---------------------------------------------------------------
 
@@ -100,9 +104,10 @@ by its size, the scenes, 12,800 B; "four" the same without a02 and a03, 10,752 B
  D | active     | the 58,880 B read back in B  | the same                                                  | yes
  E | not active | empty                        | 4,096 B, 0 files                                          | yes
 
-Not simulated, because this device does not play: an external MIDI START plays the scene under the scene cursor (measured on the
-device 2026-12-24: a project of three scenes written with the cursor on 2, 3, 1 and 2 sent back the notes of 2, 3, 1 and 2). An
-observation of 2026-10-16 that it played scene 1 whatever the cursor said (S, "Which scene the Mac's START plays") no longer holds.
+Not simulated, because this device has no MIDI: CC 12 and 13 move the active effect's knobs, at every value, 0 too, and the device stores
+the move in the project's fx_settings as value/127 (measured 2026-12-24, S, "live controls and fine pitch", facts 1 to 3). An external
+MIDI START plays the scene under the scene cursor (measured on the device 2026-12-24: a project of three scenes written with the
+cursor on 2, 3, 1 and 2 sent back the notes of 2, 3, 1 and 2). An observation of 2026-10-16 that it played scene 1 whatever the cursor said (S, "Which scene the Mac's START plays") no longer holds.
 """
 from __future__ import annotations
 
@@ -124,7 +129,6 @@ from epsysex.tar import BLOCK, build_archive, iter_members, member_payloads, tar
 
 NAME_ACCEPTED = 16                   # rule 9, A1
 PROJECT_FLAGS = 0x06                 # rule 3, A9
-MEMBER_ORDER = ("pads", "patterns", "scenes", "settings", "fx_settings")     # A14
 WRITE_SECONDS, READ_SECONDS = 2.0, 0.2   # rule 17
 RATE = 46875
 
@@ -146,12 +150,28 @@ def noise(seconds: float = 0.2, rate: int = RATE, decay: float = 0.03, level: fl
     return level * np.random.default_rng(seed).uniform(-1.0, 1.0, n) * np.exp(-np.arange(n) / (decay * rate))
 
 
+def _blocks(tar: bytes) -> dict[str, bytes]:
+    """Each member as it stands in the archive, header and padding included, by name; one that was cut short is left out."""
+    ends = {name: (at - BLOCK, at + size + tar_padding(size)) for name, at, size, _typeflag in iter_members(tar)}
+    return {name: tar[start: end] for name, (start, end) in ends.items() if end <= len(tar)}
+
+
+def cut_short(tar: bytes) -> bool:
+    end = max((at + size + tar_padding(size) for _name, at, size, _typeflag in iter_members(tar)), default=0)
+    return len(tar) - end < 1024
+
+
+def in_device_order(tar: bytes) -> bytes:
+    """The archive as the device gives it back (rule 1c). A part of an archive is left as it is."""
+    return tar if cut_short(tar) else b"".join(block for _name, block in sorted(_blocks(tar).items())) + b"\0" * 1024
+
+
 EMPTY_PROJECT = build_archive([{"name": n, "type": "5"} for n in ("pads", "pads/a", "pads/b", "pads/c", "pads/d", "patterns")])   # rule 6
 
 
 def make_project(scenes: int | list[list[int]] = 3, song: list[int] | None = None, pads: dict[tuple[str, int], dict[str, Any]] | None = None,
                  patterns: dict[str, dict[str, Any]] | None = None, bpm: float | None = 120.0, current_scene: int = 1, fx: bool = True) -> bytes:
-    """A project archive from epsysex's compiler. `scenes` is a count (scene n plays pattern n in every group) or the
+    """A project archive from epsysex's compiler, in the device's order. `scenes` is a count (scene n plays pattern n in every group) or the
     pattern numbers of groups A-D per scene; `pads` maps (group, archive pad number 1-12) to epsysex pad fields; `patterns`
     maps an id such as "C02" to its bars, events and automation. A pattern a scene names and `patterns` does not is
     written with one hit, at a tick that tells the patterns apart. No scenes, no song. The settings member is SYNTHETIC
@@ -168,7 +188,7 @@ def make_project(scenes: int | list[list[int]] = 3, song: list[int] | None = Non
         doc.update({"scenes": [{"groupPatterns": row} for row in refs], "song": song or [1], "currentScene": current_scene})
     if bpm is not None:
         doc["settings"] = {"bpm": bpm, "unsafeFabricate": True}
-    return compile_project(doc)
+    return in_device_order(compile_project(doc))
 
 
 def sparse(tar: bytes, *files: str) -> bytes:
@@ -179,18 +199,9 @@ def sparse(tar: bytes, *files: str) -> bytes:
 
 def over_active(slot: bytes, tar: bytes) -> bytes:
     """What the slot of the active project holds after the archive has been written to it: the archive, and the pad files of the
-    slot that it lacks (rule 1, A10, A14). A member that was cut short (A13) is dropped."""
-    members: dict[str, bytes] = {}
-    for archive in (slot, tar):
-        for name, at, size, typeflag in iter_members(archive):
-            end = at + size + tar_padding(size)
-            if end <= len(archive) and (archive is tar or typeflag == "5" or name.startswith("pads/")):
-                members[name] = archive[at - BLOCK: end]
-
-    def place(name: str) -> tuple[int, str]:
-        top = name.split("/")[0]
-        return MEMBER_ORDER.index(top) if top in MEMBER_ORDER else len(MEMBER_ORDER), name
-    return b"".join(members[name] for name in sorted(members, key=place)) + b"\0" * 1024
+    slot that it lacks (rule 1, 1c, A10). A member that was cut short (A13) is dropped."""
+    kept = {name: block for name, block in _blocks(slot).items() if name.startswith("pads") or name == "patterns"}
+    return b"".join(block for _name, block in sorted({**kept, **_blocks(tar)}.items())) + b"\0" * 1024
 
 
 ALL_PADS = {f"pads/{g}/p{n:02d}" for g in "abcd" for n in range(1, 13)}
@@ -199,9 +210,7 @@ BLANK_PADS = over_active(EMPTY_PROJECT, build_archive([{"name": name, "payload":
 
 def written_out(slot: bytes) -> bytes:
     """What a slot holds once its project has been made active (rule 1b, A11, A12)."""
-    end = max((at + size + tar_padding(size) for _name, at, size, _typeflag in iter_members(slot)), default=0)
-    cut_short = len(slot) - end < 1024
-    return slot if cut_short or ALL_PADS <= set(member_payloads(slot)) else over_active(BLANK_PADS, slot)
+    return slot if cut_short(slot) or ALL_PADS <= set(member_payloads(slot)) else over_active(BLANK_PADS, slot)
 
 
 def flip(data: bytes, at: int) -> bytes:
@@ -427,7 +436,7 @@ class VirtualEP133:
             self.projects[number] = tar[: int(len(tar) * keep)]
             raise error
         tar = self._reset_long_trims(tar)
-        self.projects[number] = written_out(over_active(self.projects[number], tar)) if number == self.active else tar     # rule 1
+        self.projects[number] = written_out(over_active(self.projects[number], tar)) if number == self.active else in_device_order(tar)     # rules 1, 1c
         self._written("project", number)
         self.debug_loop = self._loader_error(self.projects[number])                    # A5
 

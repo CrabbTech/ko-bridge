@@ -2,7 +2,8 @@
 
 Every project write checkpoints the slot first, writes, reads back and compares, and runs the activation dance only when
 the slot holds what was sent; otherwise the previous archive is written back. A write replaces the slot's files, but the
-active project always has a file for each of its 48 pads, also for those the archive lacks. So a write that must be exact, as
+active project always has a file for each of its 48 pads, also for those the archive lacks. The device lists the files in an order
+of its own, so the comparison is file by file and the order does not count. A write that must be exact, as
 every restore is, switches the device to another project for as long as it takes (write_project, `exact`). Sound uploads refuse occupied slots
 unless told otherwise; deletes need the acknowledgement string and spare the factory banks; what a slot held is in the library first.
 All FILE I/O is serialized by epsysex's /tmp/ep-device.lock; nothing here parallelizes it. Pad numbering helpers live
@@ -27,7 +28,7 @@ from epsysex.tar import member_payloads
 from . import config as C
 from . import library as L
 from .jobs import check
-from .project import describe, holds, is_whole, scene_patterns
+from .project import describe, holds, is_whole, same_files, scene_patterns
 
 FACTORY_SLOTS = range(1, 600)
 
@@ -117,9 +118,18 @@ def note_for_pad(group: str, pad_number: int) -> int:
     return pad_note(group, label_for_member(pad_number))
 
 
-def _restore_note(project: int, checkpoint: bytes, active: int | None, switched: bool) -> str:
+SAME_FILES = "every file in the slot is byte for byte the one that was sent; the device only lists them in an order of its own, by name, which changes nothing"
+
+
+def _order(slot: bytes, sent: bytes) -> dict[str, Any]:
+    """What a result says about a slot that has the files that were sent, when their order is another one."""
+    return {"same_files": True, "same_files_why": SAME_FILES} if slot != sent and same_files(slot, sent) else {}
+
+
+def _restore_note(project: int, checkpoint: bytes, active: int | None, switched: bool, reordered: bool) -> str:
     """What the slot holds after a restore and which project is active, in words."""
-    out = f"the slot holds exactly the checkpoint's archive, byte for byte; {f'project {active}' if active else 'no project'} is active, as before"
+    held = "files, each byte for byte, in the device's own order" if reordered else "archive, byte for byte"
+    out = f"the slot holds exactly the checkpoint's {held}; {f'project {active}' if active else 'no project'} is active, as before"
     if switched:
         out += f" (the device was switched to project {_other_project(project)} for the write and back)"
         pads = sum(name.startswith("pads/") for name in member_payloads(checkpoint))
@@ -260,7 +270,7 @@ class EP133:
     def _verify(self, project: int, after: bytes, sent: bytes, exact: bool) -> tuple[bool, list[str]]:
         """Whether the read-back `after` is what a write of `sent` has to leave, and the names of the files the slot has beyond it:
         only the active project may have any, only pads, and not when the write has to be exact."""
-        if after == sent:
+        if same_files(after, sent):
             return True, []
         if exact or self.active_project()["project"] != project:
             return False, []
@@ -272,10 +282,10 @@ class EP133:
         """Checkpoint, FILE_PUT, read back, compare, activation dance. Returns timings; raises WriteNotVerified, without the
         activation, when the slot does not read back as what was sent, after putting the previous archive back. The active
         project has a file for every pad, so the pads that what was sent has none for are named in `left_in_place`.
-        `identical` says whether the slot is byte for byte what was sent. `base` is the slot's archive when the caller has just
+        `identical` says whether the slot is byte for byte what was sent, `same_files` that it has the same files in another order. `base` is the slot's archive when the caller has just
         read it (it becomes the checkpoint without a second read), `checkpoint` the file when the caller has saved it too. `kind`
         "play" marks the bridge's own transient writes during playback, which a restore without a name passes over.
-        `exact` is for an archive that is to replace the slot, also with fewer files or none: the slot has to read back identical,
+        `exact` is for an archive that is to replace the slot, also with fewer files or none: the slot has to read back with the same files,
         for which another project is made active during the write if this one is. Afterwards the project that was active before
         is active (`active_project`), and `reload` has no meaning."""
         ckpt_s = 0.0
@@ -310,7 +320,7 @@ class EP133:
             self._take_back(project, label, base, ckpt, after, len(tar), settle, exact)
         return {"project": project, "label": label, "checkpoint": str(ckpt), "checkpoint_bytes": len(base), "bytes": len(tar),
                 "write_seconds": round(write_s, 2), "write_kbps": round(len(tar) / 1024 / write_s, 1) if write_s else None,
-                "readback_seconds": round(read_s, 2), "readback_bytes": len(after), "identical": after == tar,
+                "readback_seconds": round(read_s, 2), "readback_bytes": len(after), "identical": after == tar, **_order(after, tar),
                 **({"left_in_place": left, "left_in_place_why": f"project {project} is the active project, which always has a file for each of its {PADS} pads"}
                    if left else {})}
 
@@ -338,7 +348,7 @@ class EP133:
                                "restore_checkpoint with the checkpoint's path tries again", slot_known=False)
 
     def restore_checkpoint(self, project: int, path: str | Path | None = None) -> dict[str, Any]:
-        """Make the slot exactly a checkpoint TAR, byte for byte: the file named, or the slot's newest checkpoint of kind "write",
+        """Make the slot exactly a checkpoint TAR, every file byte for byte: the file named, or the slot's newest checkpoint of kind "write",
         which was saved before the last write the agent asked for. Files added since are gone then; which project is active does
         not change (see write_project, `exact`), and `note` says both. The restore's own checkpoint is of kind "restore", so
         asking again gives the same state. Nothing is written when the slot is exactly the checkpoint already."""
@@ -353,17 +363,17 @@ class EP133:
         m = _CHECKPOINT.fullmatch(Path(path).stem)
         restored = {"restored_from": str(path), "restored": {"label": m[3] if m else Path(path).stem, "time": m[1] if m else None}}
         current, _meta, _seconds = self.read_project(project)
-        if current == tar:
+        if same_files(current, tar):
             active = self.active_project()["project"]
-            return {"project": project, "changed": False, "identical": True, "active_project": active, **restored,
-                    "note": f"nothing was written and nothing changed: {_restore_note(project, tar, active, switched=False)}"}
+            return {"project": project, "changed": False, "identical": current == tar, **_order(current, tar), "active_project": active, **restored,
+                    "note": f"nothing was written and nothing changed: {_restore_note(project, tar, active, switched=False, reordered=current != tar)}"}
         lacking = scene_patterns(tar) - set(member_payloads(tar))
         if lacking:
             raise ValueError(f"{path} was not written: its scenes name patterns it does not hold ({', '.join(sorted(lacking))}), "
                              "which would put the device into a debug loop until it is power-cycled")
         result = self.write_project(project, tar, "restore", base=current, kind="restore", exact=True)
         active = result["active_project"]
-        return {**result, "changed": True, **restored, "note": _restore_note(project, tar, active, switched=active == project)}
+        return {**result, "changed": True, **restored, "note": _restore_note(project, tar, active, switched=active == project, reordered=not result["identical"])}
 
     def compile(self, doc: dict, base: bytes) -> bytes:
         return compile_project(doc, base_archive=base)

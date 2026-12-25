@@ -103,14 +103,17 @@ def play_pattern(midi: Midi, bpm: float, bars: int, audio_device: int | None = N
 
 
 def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | None = None, pre_roll: float = 0.5, tail: float = 1.0,
-               cancel=None) -> dict[str, Any]:
-    """Send note events at their scheduled times: each has time_s, note, velocity, duration_s (and optional channel).
+               cancel=None, controls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Send note events at their scheduled times: each has time_s, note, velocity, duration_s (and optional channel). `controls` are
+    dicts as Midi.send_control takes them, with time_s; one goes out before a note that is due at the same time. However this ends,
+    the channels they reached get reset_controllers(); the effect's knobs are up to the caller.
     A cancel or a failure on the way switches off every note that is on, sends all-notes-off and sustain-off on the channels
     used, stops the recorder and is raised again."""
     rec = _recorder(audio_device)
     sent = []
     offs: list[tuple[float, int, int]] = []         # the notes that are on: (when to switch off, note, channel)
     channels: set[int] = set()
+    controlled: set[int] = set()
     midi.hook_errors.clear()
     try:
         if rec is not None:
@@ -120,13 +123,22 @@ def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | Non
         if rec is not None:
             rec.mark("start")
         pending = sorted(({**e, "off": e["time_s"] + e.get("duration_s", 0.25)} for e in events), key=lambda e: e["time_s"])
+        moves = sorted(controls or [], key=lambda c: c["time_s"])
         i = 0
-        while i < len(pending) or offs:
+        while i < len(pending) or offs or moves:
             check(cancel)
             now = time.perf_counter() - t0
             next_on = pending[i]["time_s"] if i < len(pending) else None
             offs.sort()
             next_off = offs[0][0] if offs else None
+            if moves and all(t is None or moves[0]["time_s"] <= t for t in (next_on, next_off)):
+                if moves[0]["time_s"] > now:
+                    time.sleep(min(0.0005, moves[0]["time_s"] - now))
+                    continue
+                move = moves.pop(0)
+                controlled.add(midi.channel if move.get("channel") is None else move["channel"])       # before the send, as for a note
+                midi.send_control(move)
+                continue
             if next_off is not None and (next_on is None or next_off <= next_on):
                 if next_off > now:
                     time.sleep(min(0.0005, next_off - now))
@@ -149,9 +161,13 @@ def play_notes(midi: Midi, events: list[dict[str, Any]], audio_device: int | Non
             offs.append((e["off"], int(e["note"]), ch))     # before the send: a note-on that fails may still have gone out
             t_sent = midi.note_on(int(e["note"]), int(e.get("velocity", 100)), ch)
             sent.append({"time_s": round(t_sent - t0, 4), "scheduled_s": e["time_s"], "note": int(e["note"]), "velocity": int(e.get("velocity", 100))})
-        time.sleep(tail)
+        time.sleep(tail)                            # what rings on rings bent and held, then the controls go back
+        for ch in sorted(controlled):
+            midi.reset_controllers(ch)
     except BaseException as e:
         _clean_up(e, lambda: midi.release([(note, ch) for _t, note, ch in offs], sorted(channels)))
+        for ch in sorted(controlled):
+            _clean_up(e, lambda ch=ch: midi.reset_controllers(ch))
         if rec is not None:
             _clean_up(e, rec.stop)
         raise

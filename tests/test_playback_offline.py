@@ -347,22 +347,22 @@ def test_pattern_with_a_recorder_that_does_not_open(fakes):
 def test_automated_channels_are_reset_before_stop(fakes):
     m = FakeMidi()
     automation = {0: [{"kind": "cc", "control": 12, "value": 90}], 2: [{"kind": "pitchwheel", "pitch": -4096, "channel": 9}],
-                  50: [{"kind": "cc", "control": 13, "value": 90, "channel": 2}]}       # after the end: never sent
+                  50: [{"kind": "cc", "control": 1, "value": 90, "channel": 2}]}        # after the end: never sent
     midi.ClockDriver(m, 120.0, clocks=4, clock_automation=automation).run()
-    end = m.log[-11:]
-    assert end[-1].type == "stop"
+    end = m.log[-7:]
+    assert end[-1].type == "stop" and m.controls()[0] == (OWN, 12, 90)
     for ch in (OWN, 9):
         assert [x.pitch for x in end if x.type == "pitchwheel" and x.channel == ch] == [0]
-        assert [(x.control, x.value) for x in end if x.type == "control_change" and x.channel == ch] == [(1, 0), (12, 0), (13, 0), (64, 0)]
+        assert [(x.control, x.value) for x in end if x.type == "control_change" and x.channel == ch] == [(1, 0), (64, 0)]
     assert not any(x.channel == 2 for x in m.log if hasattr(x, "channel"))
 
 
 def test_automation_is_reset_when_a_clock_fails(fakes):
     m = FakeMidi(fail={4})                          # START, clock, controller, clock
-    driver = midi.ClockDriver(m, 120.0, clocks=8, clock_automation={0: [{"kind": "cc", "control": 12, "value": 90}]})
+    driver = midi.ClockDriver(m, 120.0, clocks=8, clock_automation={0: [{"kind": "cc", "control": 1, "value": 90}]})
     with pytest.raises(OSError, match="send 4 failed"):
         driver.run()
-    assert (OWN, 12, 0) in m.controls() and m.types()[-1] == "stop"
+    assert m.controls() == [(OWN, 1, 90), (OWN, 1, 0), (OWN, 64, 0)] and m.types()[-1] == "stop"
 
 
 # ------------------------------------------------------------------ Midi
@@ -371,8 +371,27 @@ def test_panic_covers_every_channel(fakes):
     m = FakeMidi()
     m.panic()
     assert m.types().count("stop") == 1 and m.types()[0] == "stop"
-    assert sorted(m.controls()) == [(ch, control, 0) for ch in range(16) for control in (1, 12, 13, 64, 123)]
+    assert sorted(m.controls()) == [(ch, control, 0) for ch in range(16) for control in (1, 64, 123)]
     assert [(x.channel, x.pitch) for x in m.log if x.type == "pitchwheel"] == [(ch, 0) for ch in range(16)]
+
+
+@pytest.mark.parametrize("way", ["panic", "reset_controllers", "release", "clock automation", "a phrase that fails"])
+def test_nothing_that_silences_or_resets_moves_the_knobs_of_the_effect(fakes, way):
+    """CC 12 and CC 13 are knob moves at every value, 0 too, and the device keeps them in the project (measured 2026-12-24)."""
+    m = FakeMidi(fail={3} if way == "a phrase that fails" else ())
+    if way == "panic":
+        m.panic()
+    elif way == "reset_controllers":
+        m.reset_controllers()
+        m.reset_controllers(3)
+    elif way == "release":
+        m.release([(36, 0)], [0, OWN])
+    elif way == "clock automation":
+        midi.ClockDriver(m, 120.0, clocks=4, clock_automation={0: [{"kind": "pitchwheel", "amount": 1.0}]}).run()
+    else:
+        with pytest.raises(OSError):
+            player.play_notes(m, PHRASE)
+    assert m.controls() and not {12, 13} & {control for _ch, control, _value in m.controls()}
 
 
 def test_panic_goes_on_past_a_failed_send(fakes):

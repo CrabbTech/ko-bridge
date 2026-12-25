@@ -112,7 +112,7 @@ Confirmed (source in parentheses):
 - Product byte 0x33, request-id framing, packed7, FILE INIT/GET/PUT/LIST/STAT/METADATA shapes: `epsysex.FileClient` worked unmodified for every operation (sysex-protocol.md, file-protocol.md).
 - Identity Reply carries zeroed version bytes on OS 2.5.x (sysex-protocol.md).
 - Project write flags 0x06, parent 2000, name "09"; reload by `{"active": fid}` on node 2000 plus group/pad re-selection; a never-activated slot reports no active group or pad (file-protocol.md).
-- Native-shaped archives read back byte-exact after a write, including compiler-built archives in base-archive mode (file-protocol.md normalization note).
+- Native-shaped archives read back byte-exact after a write, including compiler-built archives in base-archive mode (file-protocol.md normalization note). Their files were in the device's order already; in another order only the files are byte-exact (addendum "2026-12-24, live controls and fine pitch", fact 8).
 - The compiler's TAR dialect: zero-change rebuilds of P1 and P2 are byte-identical to the device's archives (project-format.md, tar.py).
 - Pattern header `[0, bars, count, 0]` on all 24 device-written members of P1 (project-format.md).
 - Scenes: 712 B, header `[0,0,0,0,0,4,4]`, trailer byte 3 = cursor (2 on P1, 1 on P2), song length at byte 11 (project-format.md). External MIDI START plays the cursor scene (coverage.md).
@@ -134,7 +134,7 @@ Contradicted or extended:
 - The device populates a fresh slot's `sound.*` metadata itself after an upload (amplitude, playmode, root, release, sample.end, crc); the client only needs the stream fields.
 - The identity family/member pair is 0x0020 / 2 (not in the docs).
 
-Not tested: Program Change, bank select, CC 12/13, keys mode, song-mode playback, the EP Sample Tool's acceptance of the generated .pak, deleting a slot, the ~6 s post-reload settle window the docs recommend (honoured, not probed).
+Not tested (CC 12/13 were later, see the addendum "2026-12-24, live controls and fine pitch"): Program Change, bank select, CC 12/13, keys mode, song-mode playback, the EP Sample Tool's acceptance of the generated .pak, deleting a slot, the ~6 s post-reload settle window the docs recommend (honoured, not probed).
 
 ## Human steps
 
@@ -324,7 +324,7 @@ from October come from an update is not known.
   So pattern, scene, settings and effect files are replaced exactly, active or not, and an archive with all 48 pad files reads
   back identical either way. Selecting a project has the device write out a file for every pad. Whether a pad file that an
   archive lacks is kept or written out anew, and with what bytes, is not known. `restore_checkpoint` therefore writes with the
-  slot not active, requires the read-back to be identical, and then makes the project active again if it was. October's
+  slot not active, requires every file to read back identical (in whatever order: the next addendum, fact 8), and then makes the project active again if it was. October's
   "Writes", row 5, agrees: a 57,856-byte archive over the 81,920-byte copy from row 2, on what was then the active project, read
   back identical, since it held all 48 pad files.
 - **An external MIDI START plays the scene under the scene cursor**, four trials out of four: with the cursor on scenes 2,
@@ -333,3 +333,57 @@ from October come from an update is not known.
   cursor 3 still played scene 1. The copy of the wanted scene into slot 1 described there is gone: `render_song` and
   `play_pattern(scene=n)` move the cursor for the play and move it back. "Protocol facts" and "Addendum: first songs, the
   sample library, song mode", which say that START plays the cursor scene, stand.
+
+## Addendum 2026-12-24, live controls and fine pitch
+
+Measurements on the same instrument, later the same day. Test sound: a 220 Hz band-limited sawtooth, 4 s, in a free slot; pad A "." of
+project 8 in play mode key; the device's USB audio recorded on the Mac; pitch read from the strongest partial with a 2^18-point FFT.
+
+1. **CC 12 and CC 13 are the active effect's knobs X and Y**, at once, on the group's ordinary channel (channel 1 was used). With the
+   filter and the group's send at 1.0:
+
+   | X | Centroid | Level |
+   |---|---:|---:|
+   | written as 1.0 | 4590 Hz | -37 dBFS |
+   | CC 12 = 1 | 569 Hz | not noted |
+   | CC 12 = 64 | 2030 Hz | -17.1 dBFS, the level without an effect |
+   | CC 12 = 127 | 4563 Hz | -36.6 dBFS |
+
+   So the filter is open at X 0.5, a low-pass below it and a high-pass above it. CC 13 at 1, 64 and 127, with CC 12 at 40, gave centroids
+   of 1778, 2298 and 2831 Hz.
+2. **The device stores those moves in the project.** After CC 12 = 64 and CC 13 = 127 the project's fx_settings read back with the
+   filter's X = 0.504 and Y = 1.0, where 0.5 and 0.2 had been written: close to value/127, not exactly. In the check below CC 13 = 25
+   was stored as 0.1953 and 102 as 0.8047, where value/127 gives 0.1969 and 0.8031. A tool's `effect.left` reports value/127, so it
+   can be 0.002 off what the project holds.
+3. **CC 12 = 0 and CC 13 = 0 are knob moves too.** After the bridge's reset of the controllers, which sent them, the filter that had
+   been written at X 1.0 played at a centroid of 1050 Hz and -45.9 dBFS, and stayed so for the following plays. `panic` and the end of
+   clock automation sent the same messages and so changed the project's effect. None of them sends CC 12 or 13 any more; a tool that
+   moves the knobs sends them back to where the project had them.
+4. **Pitch bend, CC 1 and CC 64 do nothing on a pad's ordinary note** (note 36 on the group's channel, play mode key): the pitch stayed
+   within 0.7 cents, and a 0.3 s note with release 20 ended at its note-off with sustain or without.
+5. **They work when the pad has a MIDI channel of its own** (pad `midi_channel` 2, messages on channel 2). Notes are then chromatic
+   from the pad's root: with the root left at the pad's own note 36, notes 48, 43, 29 and 60 played +1200.0, +699.8, -701.9 and +2400.0
+   cents. Pitch bend +8191, -8192 and +4096 gave +199.8, -199.9 and +100.1 cents; CC 1 = 127 a vibrato of 114.5 cents from peak to peak
+   without a change in level; CC 64 = 127 held a 0.3 s note until it was set to 0. A note far above the root shortens the sample, which
+   plays faster.
+6. **Velocity** 127 against 40 was -15.3 against -24.7 dBFS on both routes.
+7. **Fine pitch is byte 26 of the pad record, in cents upwards, unsigned.** Written 50: +50.4 cents, and the byte reads back 50. Pitch 1
+   with 25: +125.7 cents. -50 as epsysex's compiler encodes it (`pitchFraction` in two's complement, byte 206): +205.6 cents. So a
+   negative value must never be sent; tuning down is one semitone lower and the cents up, which is what the bridge writes.
+8. **A write to a project that is not active is stored whole, but its files come back in the device's own order.** An archive with the
+   files pads/a/p10, settings, fx_settings read back as fx_settings, pads/a/p10, settings, each byte for byte the same, 7,168 B both. The
+   order is the byte order of the full names, directories included; all 436 project archives read from this device since October have
+   it. The bridge compared the whole archives, called this a failed write and took it back. It now compares file by file.
+
+**The new code on the instrument, through the tools (2026-12-25, project 8, all put back afterwards).** A write that added effect
+settings to project 8 while it was not active was verified with `same_files` and loaded. `panic` left the stored filter at X 0.5,
+Y 0.2. `play_notes` with fx_x 0.1 and then 0.9 moved the centroid from 2032 to 624 to 4600 Hz and sent the knobs back (stored 0.5039,
+0.1953). `assign_pads(keep_unset=True)` with cents 30 changed byte 26 alone and played +30.7 cents; cents -30 wrote pitch -1 and 70
+and played -31.3. With the pad on channel 2, bend 1.0 and -0.5 gave +199.8 and -100.1 cents and the next note was centred again.
+`load_sound` put a stretch of a take into a slot and onto a pad in one call. `play_pattern` with fx_x 0.1 at step 6 played the first
+hit at 2029 Hz and the second at 689. A first run of this check stopped when a file request made half a second after `panic` timed
+out; with three seconds between them it did not. Whether `panic` was the cause was not established. The stuck-audio warning fires
+on a held, steady test tone, which is a false alarm.
+
+Not measured: CC 12 and 13 on a channel other than 1; what the other five effects do with X and Y beyond the names of their knobs;
+whether sustain and bend act in the device's own keys mode; a pad whose own channel is also the device's.

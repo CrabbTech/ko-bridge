@@ -13,9 +13,9 @@ import mido
 
 DEFAULT_NAME = "EP-133"
 
-CC_MODWHEEL = 1
-CC_PUNCH_IN_X = 12
-CC_PUNCH_IN_Y = 13
+CC_MODWHEEL = 1             # vibrato, on a pad with a MIDI channel of its own
+CC_FX_X = 12                # the active effect's knobs. Every value moves them, 0 too, and the device keeps the move in the project
+CC_FX_Y = 13                # (measured 2026-12-24, docs/spike-results.md), so nothing that resets or silences may send these
 CC_SUSTAIN = 64
 CC_ALL_NOTES_OFF = 123
 
@@ -38,7 +38,24 @@ def _zero(control: int, channel: int) -> dict:
 
 def _reset_messages(channel: int) -> list[dict]:
     return [{"type": "pitchwheel", "pitch": 0, "channel": channel},
-            *(_zero(control, channel) for control in (CC_MODWHEEL, CC_PUNCH_IN_X, CC_PUNCH_IN_Y, CC_SUSTAIN))]
+            *(_zero(control, channel) for control in (CC_MODWHEEL, CC_SUSTAIN))]
+
+
+CONTROLLERS = {"vibrato": CC_MODWHEEL, "sustain": CC_SUSTAIN, "fx_x": CC_FX_X, "fx_y": CC_FX_Y}
+
+
+def knob(value: float) -> int:
+    """An effect knob's place 0..1 as the controller value nearest to it. The range is 1-127: 0 is not sent."""
+    return max(1, min(127, round(value * 127)))
+
+
+def live_control(kind: str, value: float) -> dict:
+    """A live control as the dict that Midi.send_control and ClockDriver take: "bend" -1..1 (two semitones each way), "sustain"
+    on from 0.5, "vibrato", "fx_x" and "fx_y" 0..1."""
+    if kind == "bend":
+        return {"kind": "pitchwheel", "amount": value}
+    number = (127 if value >= 0.5 else 0) if kind == "sustain" else knob(value) if kind in ("fx_x", "fx_y") else round(value * 127)
+    return {"kind": "cc", "control": CONTROLLERS[kind], "value": number}
 
 
 class Midi:
@@ -122,7 +139,7 @@ class Midi:
         return self.send(mido.Message("note_off", note=note, velocity=0, channel=self.channel if channel is None else channel))
 
     def cc(self, control: int, value: int, channel: int | None = None) -> float:
-        """Send a MIDI Control Change message (e.g. CC 12 Punch-In FX X, CC 13 Punch-In FX Y, CC 64 Sustain)."""
+        """Send a MIDI Control Change message (CC 12 and 13 are the active effect's knobs X and Y, CC 1 vibrato, CC 64 sustain)."""
         ch = self.channel if channel is None else channel
         return self.send(mido.Message("control_change", control=max(0, min(127, int(control))), value=max(0, min(127, int(value))), channel=ch))
 
@@ -137,9 +154,21 @@ class Midi:
         pitch = int(round(clamped * 8191)) if clamped >= 0 else int(round(clamped * 8192))
         return self.pitchwheel(pitch, channel=channel)
 
+    def send_control(self, ev: dict) -> None:
+        """Send a control given as a dict: {"kind": "cc", "control": 12, "value": 90} or {"kind": "pitchwheel", "pitch": -4096}, or with
+        "amount" -1..1 for the pitch, and "channel" (0-15) unless it is this connection's own."""
+        ch = self.channel if ev.get("channel") is None else ev["channel"]
+        if ev.get("kind") == "cc":
+            self.cc(int(ev["control"]), int(ev["value"]), channel=ch)
+        elif ev.get("kind") == "pitchwheel":
+            if ev.get("amount") is not None:
+                self.pitch_bend_normalized(float(ev["amount"]), channel=ch)
+            else:
+                self.pitchwheel(int(ev.get("pitch", 0)), channel=ch)
+
     def reset_controllers(self, channel: int | None = None) -> None:
-        """On one channel (default: this connection's own): pitch bend to the centre, then value 0 on CC 1 (mod wheel),
-        CC 12 and 13 (punch-in FX X and Y) and CC 64 (sustain). No other controller is touched."""
+        """On one channel (default: this connection's own): pitch bend to the centre, then value 0 on CC 1 (vibrato) and CC 64
+        (sustain). No other controller is touched, least of all the effect's knobs (CC 12 and 13), for which 0 is a move."""
         self._send_each(_reset_messages(self.channel if channel is None else channel))
 
     def start(self) -> float:
@@ -162,8 +191,8 @@ class Midi:
 
     def panic(self) -> None:
         """Silence the device, whoever set it going: STOP, then on all 16 channels all-notes-off and what reset_controllers sends
-        (sustain off, pitch bend centred, mod wheel and punch-in FX at 0). Harmless when nothing plays. Every message is tried
-        even when one fails; the first failure is raised at the end."""
+        (sustain off, pitch bend centred, vibrato at 0). The effect stays as it is. Harmless when nothing plays. Every message is
+        tried even when one fails; the first failure is raised at the end."""
         messages = [{"type": "stop"}]
         for ch in range(16):
             messages += [_zero(CC_ALL_NOTES_OFF, ch), *_reset_messages(ch)]
@@ -179,9 +208,9 @@ class ClockDriver(threading.Thread):
     the thread early is kept in `error`: whoever joins the thread has to look at it.
 
     Optional `clock_automation` maps 0-based clock pulse index (6 clocks = 1 16th step) to a list of live MIDI
-    dicts (`{"kind": "cc", "control": 12, "value": 90}` or `{"kind": "pitchwheel", "pitch": -4096}`), allowing
-    zero-slew live Punch-In FX and tape-stop pitch dives locked to the 24-PPQN clock. On the way out every channel it
-    reached gets reset_controllers(); controllers outside that set keep their last value.
+    dicts as Midi.send_control takes them, each sent right after its clock. On the way out every channel it reached gets
+    reset_controllers(). Controllers outside that set keep their last value; putting the effect's knobs back (CC 12 and 13, which
+    the device keeps in the project) is up to the caller.
     """
 
     def __init__(self, midi: Midi, bpm: float, clocks: int | None = None, send_stop: bool = True, on_start=None,
@@ -210,16 +239,8 @@ class ClockDriver(threading.Thread):
 
     def _fire_automation(self, clock_idx: int) -> None:
         for ev in self.clock_automation.get(clock_idx, ()):
-            kind = ev.get("kind")
-            ch = ev.get("channel")
-            self._automated.add(self.midi.channel if ch is None else ch)
-            if kind == "cc":
-                self.midi.cc(int(ev["control"]), int(ev["value"]), channel=ch)
-            elif kind == "pitchwheel":
-                if "amount" in ev and ev["amount"] is not None:
-                    self.midi.pitch_bend_normalized(float(ev["amount"]), channel=ch)
-                else:
-                    self.midi.pitchwheel(int(ev.get("pitch", 0)), channel=ch)
+            self._automated.add(self.midi.channel if ev.get("channel") is None else ev["channel"])     # before the send: it may go out and fail
+            self.midi.send_control(ev)
 
     def run(self) -> None:
         try:

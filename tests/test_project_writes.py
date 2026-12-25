@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from epsysex.sysex import EPSysExError
-from epsysex.tar import build_archive, member_payloads, patch_member_in_place
+from epsysex.tar import build_archive, iter_members, member_payloads, patch_member_in_place
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import project as PJ
@@ -281,6 +281,57 @@ def test_a_write_to_a_slot_that_is_not_active_has_to_replace_it(virtual_device):
     with pytest.raises(WriteNotVerified, match="read back differently.*back on its previous archive, verified"):
         EP133().write_project(1, tar, "own")
     assert virtual_device.projects[1] == previous and virtual_device.activations == []
+
+
+def _names(tar: bytes) -> list[str]:
+    return [m[0] for m in iter_members(tar)]
+
+
+@pytest.mark.parametrize("active", [2, 9])
+def test_the_same_files_in_the_devices_own_order_are_the_same_project(virtual_device, active):
+    """An effect written into a project that has none: the compiler puts fx_settings last, the device lists it first."""
+    virtual_device.projects[9] = previous = sparse(make_project(scenes=1), *ALL_PADS, *(f"patterns/{g}01" for g in "abcd"), "scenes", "settings")
+    virtual_device.active = active
+    r = srv.write_project(9, {"fx": {"type": "filter", "x": 0.5}}, wait=True)
+    sent, = [c["data"] for c in virtual_device.calls("write_project_archive")]
+    held = virtual_device.projects[9]
+    assert _names(sent)[-1] == "fx_settings" == _names(held)[0] and held != sent and member_payloads(held) == member_payloads(sent), "written once, not taken back"
+    assert r["identical"] is False and r["same_files"] is True and "byte for byte" in r["same_files_why"] and "left_in_place" not in r
+    assert PJ.describe(held)["fx"]["type"] == "filter" and held != previous
+    again = srv.write_project(9, {"bpm": 99}, wait=True)
+    assert again["identical"] is True and "same_files" not in again and "same_files_why" not in again
+
+
+@pytest.mark.parametrize("change", [flip_last_file, lambda tar: _with(tar, "patterns/d09"),
+                                    lambda tar: build_archive([{"name": n, "payload": p} for n, p in member_payloads(tar).items() if n != "patterns/a01"])],
+                         ids=["a byte", "a file more", "a file missing"])
+@pytest.mark.parametrize("exact", [False, True])
+def test_another_order_hides_no_difference(virtual_device, change, exact):
+    virtual_device.projects[9] = previous = sparse(make_project(scenes=1), "pads/a/p01", "patterns/a01")
+    tar = _backwards(make_project(scenes=2))
+    virtual_device.alter_readback(project=9, change=change)
+    with pytest.raises(WriteNotVerified, match="read back differently.*back on its previous archive, verified"):
+        EP133().write_project(9, tar, "own", exact=exact)
+    assert virtual_device.projects[9] == previous
+
+
+def _backwards(tar: bytes) -> bytes:
+    """The same files, the last one first."""
+    return build_archive([{"name": n, "payload": tar[at: at + size], "type": kind} for n, at, size, kind in reversed(list(iter_members(tar)))])
+
+
+@pytest.mark.parametrize("active", [2, 1])
+def test_a_checkpoint_in_another_order_is_restored(virtual_device, song, active):
+    ep = EP133()
+    path = ep.checkpoint_of(1, _backwards(song), "own")
+    virtual_device.active = active
+    r = srv.restore_checkpoint(1, str(path))
+    assert virtual_device.projects[1] == song or active == 1 and member_payloads(song).items() <= member_payloads(virtual_device.projects[1]).items()
+    assert (r["changed"], r["identical"], r["same_files"]) == (True, False, True) and virtual_device.active == active
+    assert r["note"].startswith("the slot holds exactly the checkpoint's files, each byte for byte, in the device's own order; ")
+    writes = len(virtual_device.calls("write_project_archive"))
+    again = srv.restore_checkpoint(1, str(path))
+    assert (again["changed"], again["identical"], again["same_files"]) == (False, False, True) and len(virtual_device.calls("write_project_archive")) == writes
 
 
 @pytest.mark.parametrize("fault", ["raises", "differs"])
