@@ -11,11 +11,12 @@ relying on it.
 
  rule                                                        | citation
  ------------------------------------------------------------+---------------------------------------------------------------
- 1  a project write unpacks into the slot: the archive's     | measured on the device 2026-12-24: 10,752 B written over
-    members are written, the others stay. The read-back is   | 61,952 B read back at 58,880 B with the extra pattern
-    the slot's whole content in the device's member order;   | members still there; the empty 4,096 B archive written over
-    so an archive with every member the slot has reads back  | a project left it unchanged. Byte for byte when nothing
-    byte for byte as written                                 | else is in the slot: S:97-102, S:115
+ 1  a project write replaces the slot's files with the       | measured on the device 2026-12-24, thirteen writes, see the
+    archive's, and the slot reads back as the archive, byte  | tables below and S, "Addendum 2026-12-24"; S "Writes" row 5
+    for byte. Only the active project has more: a file for   |
+    each of its 48 pads, also for those the archive lacks    |
+ 1b making a project active writes out its 48 pad files: the | measured 2026-12-24: slots of 6 and of 8 files read back with
+    slot reads back with a file for every pad                | 53 and 55 right after they were selected
  2  a sound's PCM reads back byte for byte as written        | S:99-100, S:124
  3  file id of project P = 3000 + (P - 1) * 1000; a sound's  | FC project_fid, sound_fid; ep133.py active_project;
     is its slot number; /sounds is 1000, /projects 2000      | J roundtrip.json active_before (4000 = project 2)
@@ -62,15 +63,42 @@ relying on it.
  A8 a pad record on an empty sound slot is stored as written | ASSUMED: not tried; the bridge refuses to write one
  A9 the flags of a node are the ones it was created with     | ASSUMED: created with 0x06 and 0x05 (S:114, S:124), the
                                                              | flags in a reply were not recorded
- A10 after a merge the members read back as pads, patterns,  | ASSUMED: this is the order of every device-made archive seen
-    scenes, settings, fx_settings, sorted by name in each    | (epsysex/tar.py, S:116); the order after a merge was not noted
- A11 a directory entry in the archive never removes the      | ASSUMED: the empty archive (six directory entries) removed
-    files in that directory                                  | nothing; no other mix of entries was tried
- A12 no file operation used here empties a slot              | ASSUMED: whether the device's own project erase is the only
-                                                             | way to do that is not known
+ A10 a pad file that an archive written to the active        | ASSUMED: the files were counted, not compared: they may as
+    project lacks keeps the bytes the slot had               | well be reset, or written out from the device's memory
+ A11 activation leaves the pad files that exist as they are  | ASSUMED: whether the device rewrites them was not looked at
+ A12 the pad files it adds are those of an unassigned pad    | ASSUMED: the compiler's record of one (EC base_pad_payload). A
+                                                             | slot that holds a part of an archive is left as it is
  A13 a write that is cut short leaves the first part of the  | ASSUMED: never seen; the worst case for the bridge. The device
     archive and nothing else in the slot                     | may as well keep the members that did not arrive
+ A14 the active project reads back as pads, patterns, scenes,| ASSUMED: this is the order of every device-made archive seen
+    settings, fx_settings, sorted by name in each            | (epsysex/tar.py, S:116); with kept pad files it was not noted
+ A15 a write to the slot that was active is safe as soon as  | ASSUMED: whether the device needs time after a switch, or still
+    the switch to another project has been read back         | writes to the slot it left, was not looked at
  ------------------------------------------------------------+---------------------------------------------------------------
+
+Rule 1, as measured on 2026-12-24 (project 8, with project 9 or 8 active; "sparse" is an archive of 10,752 B):
+
+ slot       | archive written          | slot before        | slot after                            | reads back as sent
+ -----------+--------------------------+--------------------+---------------------------------------+-------------------
+ not active | full, 57,856 B, 52 files | 62,976 B, 57 files | 57,856 B, 52 files                    | yes
+ not active | sparse, 6 files          | 57,856 B, 52 files | 10,752 B, 6 files                     | yes
+ not active | empty, 4,096 B, 0 files  | 10,752 B, 6 files  | 4,096 B, 0 files                      | yes
+ not active | sparse, 6 files          | 4,096 B, 0 files   | 10,752 B, 6 files                     | yes
+ active     | empty, 0 files           | 58,880 B, 53 files | 53,248 B, 48 files (pads, no pattern) | no
+ active     | full, 52 files           | 53,248 B, 48 files | 57,856 B, 52 files                    | yes
+ active     | sparse, 6 files          | 57,856 B, 52 files | 58,880 B, 53 files                    | no
+ not active | empty, 0 files           | 58,880 B, 53 files | 4,096 B, 0 files                      | yes
+
+The same day on project 8, the names of the files read back each time ("six" is one pad, patterns a01 a02 a03 b01 c01 d01 and, going
+by its size, the scenes, 12,800 B; "four" the same without a02 and a03, 10,752 B):
+
+   | slot       | archive written              | slot after                                                | reads back as sent
+ --+------------+------------------------------+-----------------------------------------------------------+-------------------
+ A | not active | six                          | 12,800 B; 60,928 B with 48 pads once it was selected      | yes
+ B | active     | four                         | 58,880 B, 48 pads, patterns a01 b01 c01 d01               | no
+ C | active     | six                          | 60,928 B, 48 pads, six patterns                           | no
+ D | active     | the 58,880 B read back in B  | the same                                                  | yes
+ E | not active | empty                        | 4,096 B, 0 files                                          | yes
 
 Not simulated, because this device does not play: an external MIDI START plays the scene under the scene cursor (measured on the
 device 2026-12-24: a project of three scenes written with the cursor on 2, 3, 1 and 2 sent back the notes of 2, 3, 1 and 2). An
@@ -87,7 +115,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import numpy as np
-from epsysex.compile import SCENE_CHUNK_SIZE, SCENE_HEADER_SIZE, SCENES_SIZE, compile_project
+from epsysex.compile import SCENE_CHUNK_SIZE, SCENE_HEADER_SIZE, SCENES_SIZE, base_pad_payload, compile_project
 from epsysex.devicelock import LOCK_PATH, DeviceLockError
 from epsysex.fileclient import (PROJECTS_NODE_ID, SOUND_CREATE_FLAGS, SOUNDS_NODE_ID, FileClient, _validate_sample_metadata, group_root_fid,
                                 project_fid, sound_fid)
@@ -96,7 +124,7 @@ from epsysex.tar import BLOCK, build_archive, iter_members, member_payloads, tar
 
 NAME_ACCEPTED = 16                   # rule 9, A1
 PROJECT_FLAGS = 0x06                 # rule 3, A9
-MEMBER_ORDER = ("pads", "patterns", "scenes", "settings", "fx_settings")     # rule 1, A10
+MEMBER_ORDER = ("pads", "patterns", "scenes", "settings", "fx_settings")     # A14
 WRITE_SECONDS, READ_SECONDS = 2.0, 0.2   # rule 17
 RATE = 46875
 
@@ -143,19 +171,37 @@ def make_project(scenes: int | list[list[int]] = 3, song: list[int] | None = Non
     return compile_project(doc)
 
 
-def unpack(slot: bytes, tar: bytes) -> bytes:
-    """What a slot holds after the archive has been written to it (rule 1, A10, A11). A member that was cut short (A13) is dropped."""
+def sparse(tar: bytes, *files: str) -> bytes:
+    """The archive with its directories and, of its files, only those named."""
+    return build_archive([{"name": name, "type": typeflag, "payload": tar[at: at + size]} for name, at, size, typeflag in iter_members(tar)
+                          if typeflag == "5" or name in files])
+
+
+def over_active(slot: bytes, tar: bytes) -> bytes:
+    """What the slot of the active project holds after the archive has been written to it: the archive, and the pad files of the
+    slot that it lacks (rule 1, A10, A14). A member that was cut short (A13) is dropped."""
     members: dict[str, bytes] = {}
     for archive in (slot, tar):
-        for name, at, size, _typeflag in iter_members(archive):
+        for name, at, size, typeflag in iter_members(archive):
             end = at + size + tar_padding(size)
-            if end <= len(archive):
+            if end <= len(archive) and (archive is tar or typeflag == "5" or name.startswith("pads/")):
                 members[name] = archive[at - BLOCK: end]
 
     def place(name: str) -> tuple[int, str]:
         top = name.split("/")[0]
         return MEMBER_ORDER.index(top) if top in MEMBER_ORDER else len(MEMBER_ORDER), name
     return b"".join(members[name] for name in sorted(members, key=place)) + b"\0" * 1024
+
+
+ALL_PADS = {f"pads/{g}/p{n:02d}" for g in "abcd" for n in range(1, 13)}
+BLANK_PADS = over_active(EMPTY_PROJECT, build_archive([{"name": name, "payload": bytes(base_pad_payload())} for name in sorted(ALL_PADS)]))
+
+
+def written_out(slot: bytes) -> bytes:
+    """What a slot holds once its project has been made active (rule 1b, A11, A12)."""
+    end = max((at + size + tar_padding(size) for _name, at, size, _typeflag in iter_members(slot)), default=0)
+    cut_short = len(slot) - end < 1024
+    return slot if cut_short or ALL_PADS <= set(member_payloads(slot)) else over_active(BLANK_PADS, slot)
 
 
 def flip(data: bytes, at: int) -> bytes:
@@ -380,7 +426,8 @@ class VirtualEP133:
             keep, error = self._interruptions.pop("write_project_archive")
             self.projects[number] = tar[: int(len(tar) * keep)]
             raise error
-        self.projects[number] = unpack(self.projects[number], self._reset_long_trims(tar))
+        tar = self._reset_long_trims(tar)
+        self.projects[number] = written_out(over_active(self.projects[number], tar)) if number == self.active else tar     # rule 1
         self._written("project", number)
         self.debug_loop = self._loader_error(self.projects[number])                    # A5
 
@@ -410,6 +457,7 @@ class VirtualEP133:
 
     def _activate(self, number: int) -> None:
         self.active = number
+        self.projects[number] = written_out(self.projects[number])                    # rule 1b
         self.activations.append(number)
         self._selected.setdefault(number, (project_fid(number) + 200, project_fid(number) + 206))   # rule 5
 

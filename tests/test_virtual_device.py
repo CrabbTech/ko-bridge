@@ -15,7 +15,8 @@ from epsysex.tar import member_payloads, patch_member_in_place
 import ko_bridge
 from ko_bridge.project import describe
 
-from .virtual_ep133 import EMPTY_PROJECT, VirtualEP133, VirtualFileClient, build_archive, make_project, noise, pcm16, tone, unpack
+from .virtual_ep133 import (ALL_PADS, EMPTY_PROJECT, VirtualEP133, VirtualFileClient, base_pad_payload, build_archive, make_project, noise, over_active, pcm16,
+                            sparse, tone)
 
 
 @pytest.fixture
@@ -59,20 +60,79 @@ def test_a_project_reads_back_as_written_and_the_client_names_it(client, device)
     assert len(EMPTY_PROJECT) == 4096 and device.projects[6] == EMPTY_PROJECT and describe(EMPTY_PROJECT)["members"] == 6
 
 
-def test_a_write_unpacks_into_the_slot_and_removes_nothing(client, device):
-    """Both observations of 2026-12-24: the empty archive over a project, and one with fewer patterns over one with more."""
-    big, small = make_project(scenes=3, bpm=97.0), make_project(scenes=1, bpm=120.0)
-    client.write_project_archive(9, big)
-    client.write_project_archive(9, EMPTY_PROJECT)
-    assert client.read_project_archive(9)[0] == big
-    client.write_project_archive(9, small)
-    back = client.read_project_archive(9)[0]
-    files = member_payloads(back)
-    assert files == {**member_payloads(big), **member_payloads(small)} and len(small) < len(back) == len(big) and describe(back)["bpm"] == 120.0
-    assert list(files) == list(member_payloads(big)), "in the device's order"
-    assert unpack(big[: len(big) // 2], big) == big == unpack(EMPTY_PROJECT, big), "what was cut short is replaced"
-    client.write_project_archive(9, build_archive([{"name": "patterns/b07", "payload": bytes(4)}]))
-    assert list(member_payloads(client.read_project_archive(9)[0])).index("patterns/b07") == list(files).index("patterns/b03") + 1
+def test_the_eight_writes_that_were_measured(client, device):
+    """The first table in the header, row by row, with archives of the same number of files."""
+    full = make_project(scenes=[[1, 1, 1, 1]], bpm=97.0)
+    full = sparse(full, *(ALL_PADS | {"patterns/a01", "scenes", "settings", "fx_settings"}))
+    full = patch_member_in_place(full, "scenes", bytes(712))                      # no scene, so none names a pattern it lacks
+    few = sparse(make_project(scenes=[[1, 1, 1, 1]], bpm=120.0), "pads/a/p01", "patterns/a01", "patterns/b01", "settings", "fx_settings")
+    few = build_archive([{"name": n, "payload": p} for n, p in {**member_payloads(few), "scenes": bytes(712)}.items()])
+    more = make_project(scenes=[[1, 1, 1, 1], [2, 2, 1, 1]])
+    sizes = [len(member_payloads(tar)) for tar in (full, few, more)]
+    assert sizes == [52, 6, 57]
+    device.projects[8], device.active = more, 9
+    for active, archive, files, identical in [(False, full, 52, True), (False, few, 6, True), (False, EMPTY_PROJECT, 0, True), (False, few, 6, True),
+                                              (True, EMPTY_PROJECT, 48, False), (True, full, 52, True), (True, few, 53, False), (False, EMPTY_PROJECT, 0, True)]:
+        if active != (device.active == 8):
+            client.reload_project(8 if active else 9, cycle=False)
+            assert not active or len(member_payloads(client.read_project_archive(8)[0])) == 53, "a slot of 6 files after it was selected"
+        client.write_project_archive(8, archive)
+        back = client.read_project_archive(8)[0]
+        assert (len(member_payloads(back)), back == archive) == (files, identical)
+
+
+def test_the_trial_with_the_names_read_back(client, device):
+    """The second table in the header: patterns are replaced in the active project too, and its pads are always 48."""
+    def named(*patterns):
+        tar = make_project(scenes=[[1, 1, 1, 1]], patterns={"A02": {}, "A03": {}}, bpm=None, fx=False)
+        return sparse(tar, "pads/a/p01", "scenes", *(f"patterns/{p}" for p in patterns))
+    four, six = named("a01", "b01", "c01", "d01"), named("a01", "a02", "a03", "b01", "c01", "d01")
+    device.active = 9
+
+    def read():
+        return client.read_project_archive(8)[0]
+
+    def patterns():
+        files = set(member_payloads(read()))
+        assert files >= ALL_PADS | {"scenes"}
+        return {name[9:] for name in files - ALL_PADS - {"scenes"}}
+    client.write_project_archive(8, six)                                                              # A
+    assert read() == six
+    client.reload_project(8, cycle=False)
+    assert patterns() == {"a01", "a02", "a03", "b01", "c01", "d01"}
+    client.write_project_archive(8, four)                                                             # B
+    held = read()
+    assert patterns() == {"a01", "b01", "c01", "d01"} and held != four
+    client.write_project_archive(8, six)                                                              # C
+    assert patterns() == {"a01", "a02", "a03", "b01", "c01", "d01"}
+    client.write_project_archive(8, held)                                                             # D
+    assert read() == held
+    client.reload_project(9, cycle=False)
+    client.write_project_archive(8, EMPTY_PROJECT)                                                    # E
+    assert read() == EMPTY_PROJECT
+
+
+def test_the_active_project_keeps_the_pads_an_archive_lacks(client, device):
+    big, few = make_project(scenes=3, pads={("B", 3): {"slot": 1, "trimEnd": 100}}), sparse(make_project(scenes=1), "pads/a/p01", "patterns/b07", "patterns/a01")
+    device.projects[9], device.active = big, 9
+    client.write_project_archive(9, few)
+    files = member_payloads(client.read_project_archive(9)[0])
+    assert set(files) == ALL_PADS | {"patterns/a01"} and files["pads/b/p03"] == member_payloads(big)["pads/b/p03"]
+    assert list(files) == sorted(files), "pads before patterns, each by name"
+    assert over_active(big[: len(big) // 2], big) == big == over_active(EMPTY_PROJECT, big), "what was cut short is replaced"
+
+
+def test_selecting_a_project_writes_out_its_pads(client, device):
+    device.projects[9] = few = sparse(make_project(scenes=1, pads={("B", 3): {"slot": 1, "trimEnd": 100}}), "pads/b/p03", "patterns/a01")
+    client.reload_project(9, cycle=False)
+    files = member_payloads(client.read_project_archive(9)[0])
+    assert set(files) == ALL_PADS | {"patterns/a01"} and files["pads/b/p03"] == member_payloads(few)["pads/b/p03"] != bytes(base_pad_payload()) == files["pads/a/p01"]
+    held = device.projects[9]
+    client.reload_project(9)
+    assert device.projects[9] == held and set(member_payloads(device.projects[1])) >= ALL_PADS, "once is enough"
+    device.projects[8] = held[: len(held) // 2]
+    client.reload_project(8, cycle=False)
+    assert device.projects[8] == held[: len(held) // 2], "a part of an archive is left as it is"
 
 
 def test_reload_activates_directly_or_by_way_of_another_project(client, device):
@@ -149,8 +209,10 @@ def test_a_broken_scene_or_pattern_is_a_debug_loop_until_power_cycled(client, de
     assert 600 in device.sounds and broken != EMPTY_PROJECT, "nothing gets through"
     device.power_cycle()
     client.write_project_archive(9, EMPTY_PROJECT)
-    assert device.projects[9] == broken and device.debug_loop == text, "an empty archive does not take the broken file away"
-    device.power_cycle()
+    assert client.read_project_archive(9)[0] == EMPTY_PROJECT, "the slot is not active, so the broken file is gone"
+    device.projects[9], device.active = broken, 9
+    client.write_project_archive(9, sparse(make_project(scenes=1), "settings"))
+    assert device.debug_loop is None and "patterns/a01" not in member_payloads(device.projects[9]), "nor does the active project keep it"
     client.write_project_archive(9, make_project(scenes=1))
     assert client.read_project_archive(9)[0] == make_project(scenes=1), "good files over the broken ones do"
 

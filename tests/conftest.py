@@ -7,8 +7,8 @@ the test. A test that asks for the `virtual_device` fixture finds an EP-133 made
 `device`: needs the EP-133. It skips cleanly when the instrument is not connected over USB, and also when
 KO_BRIDGE_DEVICE_TESTS=1 is not set, because several sessions and apps drive the same hardware at once and a device run
 must be an explicit choice. Writes go to the scratch project (KO_BRIDGE_SCRATCH_PROJECT, default 9, a slot the owner
-declared expendable) and to free sound slots from 600 up; what a test changed is put back when it ends, but a pattern it
-added stays in the slot, because no write removes one. The real KO_BRIDGE_HOME is used so checkpoints of real writes are kept.
+declared expendable) and to free sound slots from 600 up; what a test changed is put back when it ends. The real
+KO_BRIDGE_HOME is used so checkpoints of real writes are kept.
 
 `paid`: sends a real request to Gemini. Without KO_BRIDGE_PAID_TESTS=1 the key is removed from the test process and the
 secrets files are not consulted, so any cloud path raises GeminiUnavailable instead of calling out.

@@ -438,15 +438,14 @@ def test_write_pattern_without_set_scene_leaves_the_scenes_alone(virtual_device)
 
 def test_restoring_twice_without_a_name_stays_at_the_state_before_the_last_write(virtual_device):
     srv.write_project(9, {"pads": [PAD]}, wait=True)
-    before_b = member_payloads(virtual_device.projects[9])
+    before_b = virtual_device.projects[9]
     srv.write_project(9, {"pads": [{**PAD, "amplitude": 50}, {**PAD, "pad": "2"}]}, wait=True)
-    after_b = member_payloads(virtual_device.projects[9])
+    assert virtual_device.projects[9] != before_b
     r = srv.restore_checkpoint(9)
-    first = virtual_device.projects[9]
+    assert virtual_device.projects[9] == before_b
     again = srv.restore_checkpoint(9)
-    assert member_payloads(first) == {**before_b, "pads/a/p08": after_b["pads/a/p08"]} and virtual_device.projects[9] == first
-    assert r["left_in_place"] == again["left_in_place"] == ["pads/a/p08"] and "the pads, scenes and settings among them still apply" in r["note"]
-    assert (r["changed"], again["changed"], r["identical"]) == (True, False, False)
+    assert virtual_device.projects[9] == before_b and (r["changed"], again["changed"], r["identical"], again["identical"]) == (True, False, True, True)
+    assert "left_in_place" not in r and "left_in_place" not in again
 
 
 def test_a_restore_without_a_name_never_takes_a_failed_readback(virtual_device):

@@ -45,10 +45,10 @@ get_status. Sounds live in slots that all projects share (list_sounds); search_s
 computer, generate_sounds makes any sound you can describe (about $0.10 a request, under a daily limit), and load_sound
 puts one on the device. A project slot (1-9) holds pads, patterns, scenes, BPM and FX: describe_project reads it,
 write_project writes it from a spec, assign_pads and write_pattern are the short forms. Every project write saves the slot
-as a checkpoint first, is read back, and is undone if it differs; restore_checkpoint puts back what the slot held before
-the last write, but no write removes a file: patterns added since stay in the slot. Checkpoints do not hold sounds: what
-a sound slot held is copied into the library before it is replaced or deleted. play_notes plays pads live; play_pattern
-records the scene under the scene cursor, or the one you name, and grades it against the grid, which needs the device
+as a checkpoint first, is read back, and is undone if it differs; restore_checkpoint makes the slot exactly what it was
+before the last write, briefly switching the device to another project if it is the active one. Checkpoints do not hold
+sounds: what a sound slot held is copied into the library before it is replaced or deleted. play_notes plays pads live;
+play_pattern records the scene under the scene cursor, or the one you name, and grades it against the grid, which needs the device
 set to receive MIDI clock (human_steps("midi_clock_in")). panic silences the device. Anything longer than about 25 s
 comes back at once as a job: poll job_status(job_id) and send no other device calls meanwhile. System settings cannot be
 read or written over USB: human_steps gives the key presses, and search_manual searches the device's own guide."""
@@ -575,7 +575,7 @@ def _write(project: int, spec: ProjectSpec, label: str, reload: bool, wait: bool
 
 @mcp.tool(annotations=OVERWRITES)
 def write_project(project: Project, spec: Annotated[ProjectSpec, Param(description='the format of get_guide("project")')], reload: bool = True, wait: bool | None = None) -> dict[str, Any]:
-    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot: compile the spec over the slot's current archive (unmentioned pads, patterns and members survive; `scene` changes scene 1 only, `scenes` replaces the whole list, neither leaves the scenes alone), checkpoint the slot, write, read back and compare byte for byte, then reload so the device plays it. When the comparison fails the previous archive is put back and this raises. A write adds and replaces; it cannot remove a pattern from the slot or empty it. `changes` in the result lists what the write did to the slot; describe_project shows what it holds then. About 13 s for a 60 KB project."""
+    """Write pads, patterns, fader lanes, scenes, BPM and FX into a project slot: compile the spec over the slot's current archive (unmentioned pads, patterns and members survive; `scene` changes scene 1 only, `scenes` replaces the whole list, neither leaves the scenes alone), checkpoint the slot, write, read back and compare byte for byte, then reload so the device plays it. When the comparison fails the previous archive is put back and this raises. A spec adds and replaces, it does not remove a pattern; restore_checkpoint takes back what was added. The active project always has all 48 pad files: `left_in_place` names those the write did not hold. `changes` in the result lists what the write did to the slot; describe_project shows what it holds then. About 13 s for a 60 KB project."""
     return _write(project, _spec(spec), "write", reload, wait)
 
 
@@ -611,7 +611,7 @@ def list_checkpoints(project: Project | None = None, limit: Annotated[int, Param
 
 @mcp.tool(annotations=OVERWRITES)
 def restore_checkpoint(project: Project, checkpoint: str | None = None) -> dict[str, Any]:
-    """Put back every file a saved archive holds: scenes, song, cursor, pads, settings, effects and its patterns, with the same bytes. It cannot remove files added since: they stay in the slot and are named in `left_in_place` (a pattern no scene names does not play). Without a name: what the slot held before the last write that was asked for (write_project, assign_pads, write_pattern, chop_sample); asking again gives the same state, it does not go further back or undo the restore. With `checkpoint` (a path from list_checkpoints): that one. What the slot held is checkpointed first (kind "restore"). The result says which one was restored and, in `note`, what the slot holds now; `changed` is false when it held all of that already."""
+    """Make a project slot exactly what a saved archive holds, byte for byte: what was added since is gone, and a checkpoint of an empty slot empties it. If the slot is the active project, the device is switched to another project for the write and back (it then adds a file for every pad the checkpoint has none for); otherwise the active project is left alone. Without a name: what the slot held before the last write that was asked for (write_project, assign_pads, write_pattern, chop_sample); asking again gives the same state, it does not go further back or undo the restore. With `checkpoint` (a path from list_checkpoints): that one. What the slot held is checkpointed first (kind "restore"). The result says which one was restored and, in `note`, what the slot holds and which project is active; `changed` is false when the slot was exactly that already."""
     with _device() as (ep, _c):
         if checkpoint is not None:
             real = os.path.realpath(os.path.expanduser(checkpoint))

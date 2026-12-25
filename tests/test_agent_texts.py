@@ -141,6 +141,9 @@ def test_the_factory_sounds_are_in_slots_1_to_599():
     ("guide quickstart", "One thing at a time: long work runs as a job, and while it does the device takes no other call."),
     ("guide quickstart", "critique_take sends the recording to Google with every call; billed by its length, not counted in the limit. With use_gemini=False it only measures and sends nothing."),
     ("guide project", "the record is written whole, so a field you leave out gets its default, not the value the pad had."),
+    ("instructions", "restore_checkpoint makes the slot exactly what it was before the last write, briefly switching the device to another project if it is the active one."),
+    ("guide device", "A written archive replaces the slot's files; only the active project always has a file for each of its 48 pads, also for those the archive lacks"),
+    ("tool restore_checkpoint", "what was added since is gone, and a checkpoint of an empty slot empties it."),
     ("tool delete_sound", "The device has no undo"),
     ("tool critique_take", "Without the key, or with use_gemini=False, nothing is sent and the measurements come back alone."),
 ])

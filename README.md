@@ -23,8 +23,9 @@ Each server binds only its own MIDI ports and audio device, so both can run side
 | Jobs | `job_status`, `list_jobs`, `cancel_job` |
 
 Every project write is checkpointed, read back and compared byte for byte, then reloaded on the device; a write that reads back
-differently is taken back, and `restore_checkpoint` puts back everything a slot held before the last write. Neither removes
-files added since, because a write never deletes any. Playback keeps a
+differently is taken back, and `restore_checkpoint` makes a slot exactly what it was before the last write. If that slot is the
+active project, the device is switched to another project for the write and back, because the active project always has a file
+for each of its 48 pads, also for those a written archive lacks. Playback keeps a
 6 s distance from FILE traffic (see [docs/spike-results.md](docs/spike-results.md) for why). System settings cannot be
 reached over USB; `human_steps` gives the exact key presses (MIDI clock receive is `SHIFT+ERASE`, `1 0 1`, `MAIN`).
 
@@ -121,8 +122,8 @@ The offline tests are isolated: each has a home folder of its own, the server ru
 Without `KO_BRIDGE_PAID_TESTS=1` the Gemini key is removed from the test process.
 
 The device tests run only with `KO_BRIDGE_DEVICE_TESTS=1` and the EP-133 connected, because several bridge processes share the
-hardware. They write to the instrument: to the scratch project (`KO_BRIDGE_SCRATCH_PROJECT`, default 9), whose archive is written
-back afterwards (patterns the tests added stay in it), and to free sound slots from 600 up, which are deleted again. They use the real `KO_BRIDGE_HOME`, so checkpoints,
+hardware. They write to the instrument: to the scratch project (`KO_BRIDGE_SCRATCH_PROJECT`, default 9), whose archive is put
+back afterwards, and to free sound slots from 600 up, which are deleted again. They use the real `KO_BRIDGE_HOME`, so checkpoints,
 takes and library records of these runs land there. The playback tests need MIDI clock set to receive on the device.
 
 ## Spike (2026-10-16)

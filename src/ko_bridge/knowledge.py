@@ -61,9 +61,9 @@ What costs money (all of it needs GEMINI_API_KEY; get_status says whether it is 
 
 What the bridge protects, and what it does not:
 - Every project write saves the slot as a checkpoint first and is read back; when that differs, the previous archive is put
-  back and the write reports an error. restore_checkpoint(n) puts back what the slot held before the last write that was
-  asked for, however often it is called; older states go by name (list_checkpoints). It cannot remove what was added since:
-  such patterns stay in the slot, and do not play once no scene names them. No write can empty or shrink a project.
+  back and the write reports an error. restore_checkpoint(n) makes the slot exactly what it was before the last write that
+  was asked for, however often it is called; older states go by name (list_checkpoints), and one of an empty slot empties it.
+  When n is the active project the device switches to another project for a moment and back.
 - Checkpoints hold projects, not sounds. An occupied sound slot is replaced or deleted only with the acknowledgement text the
   tool asks for, and what it held is copied into the library first, so that load_sound can put it back. That is all that
   protects the factory sounds in 1-599 from being replaced; delete_sound wants allow_factory=True for them as well.
@@ -93,9 +93,10 @@ not, on the same mix.
 Time: 96 ticks a beat. The device sets a time signature per scene, but the bridge calculates in 4/4 throughout: bar lengths
 (384 ticks), the grading and the number of clocks sent. Results point out a scene that is not in 4/4.
 A project archive holds 48 pad records, up to 99 patterns a group (at most 255 events and lane points each), up to 99 scenes,
-the song, and settings (BPM, faders, effect, compressor, sidechain). The device unpacks a written archive into the slot: files in
-it are added or replaced, files it lacks stay (measured 2026-12-24). So no write, and no restore, removes a pattern or empties a
-slot. The bridge compiles your spec over the current archive, so what you do not name stays.
+the song, and settings (BPM, faders, effect, compressor, sidechain). A written archive replaces the slot's files; only the
+active project always has a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24). The bridge
+compiles your spec over the current archive, so what you do not name stays as it is. restore_checkpoint puts a slot back exactly:
+if it is the active project, the device is switched to another one for the write and back.
 Speed: sound upload about 24 KB/s (a 2 s mono sound 8 s, twelve of them 3 minutes with verification), project write about
 11 KB/s and 2 s, reads 25-29 KB/s, a full backup of 52 MB of sounds 29 minutes.
 Settling: when a pad was hit 3 s after a project switch, the USB audio once stuck on a constant buzz. The bridge's own playing
@@ -141,7 +142,8 @@ order the device's own song mode plays and render_song records. "current_scene" 
 Which scene plays: the one under the scene cursor. play_pattern(scene=n) and render_song move the cursor for the play and move
 it back afterwards, however the play ends. write_pattern puts its pattern into scene 1, so play_pattern(scene=1) plays it
 wherever the cursor is.
-A pattern cannot be removed, only replaced: to silence one, write it without events or point the scenes at another.
+A spec does not remove a pattern: to silence one, write it without events or point the scenes at another. restore_checkpoint
+goes back to a state without it.
 BPM and fader_bases need a slot that has settings; for an empty slot they are taken from a backup or checkpoint of another
 project that has them. If there is none the write says so; backup_device(sounds=False) saves all nine projects in seconds."""
 

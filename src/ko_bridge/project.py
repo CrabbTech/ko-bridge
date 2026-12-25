@@ -22,7 +22,7 @@ from typing import Any, Literal
 
 from epsysex.compile import (SCENE_CHUNK_SIZE, SCENE_CURSOR_OFFSET, SCENE_HEADER_SIZE, SCENES_SIZE, SONG_ENTRIES_OFFSET, SONG_LENGTH_OFFSET,
                              compile_project)
-from epsysex.tar import build_archive, iter_members, member_payloads, patch_member_in_place, tar_padding
+from epsysex.tar import iter_members, member_payloads, patch_member_in_place, tar_padding
 from pydantic import BaseModel, Field
 
 PPQN = 96
@@ -369,8 +369,8 @@ def is_whole(tar: bytes) -> bool:
     return len(tar) - end >= 1024 and not any(tar[end:])
 
 
-# The device unpacks an archive into the slot: it writes the members the archive has and keeps those it lacks (measured
-# 2026-12-24: 10,752 B written over 61,952 B read back at 58,880 B, with the patterns the archive did not hold still there).
+# A write replaces the slot's files with the archive's, and the slot then reads back as the archive, byte for byte. Only the active
+# project has more: a file for each of its 48 pads, also for those the archive lacks (measured 2026-12-24, docs/spike-results.md).
 
 def _members(tar: bytes) -> dict[str, bytes | None]:
     """Every member's payload by name; None for a directory."""
@@ -389,14 +389,6 @@ def holds(slot: bytes, wanted: bytes) -> tuple[bool, list[str]]:
     except ValueError:              # a header that cannot be read
         return False, []
     return all(name in have and have[name] == payload for name, payload in want.items()), [name for name in have if name not in want]
-
-
-def unpacked(slot: bytes, sent: bytes) -> bytes:
-    """What the slot holds after the device has unpacked the archive `sent` into it."""
-    have, new = _members(slot), _members(sent)
-    if set(have) <= set(new):
-        return sent
-    return build_archive([{"name": name, "type": "5"} if payload is None else {"name": name, "payload": payload} for name, payload in {**have, **new}.items()])
 
 
 def scene_patterns(tar: bytes) -> set[str]:
@@ -463,9 +455,9 @@ def time_signature_note(desc: dict[str, Any], numbers) -> str | None:
 
 
 def changes(base: bytes, new: bytes) -> dict[str, Any]:
-    """What writing the archive `new` does to a slot that holds `base`, from comparing what the slot holds before and after the device
-    has unpacked it; only what differs is listed."""
-    before, after = describe(base), describe(unpacked(base, new))
+    """What writing the archive `new` does to a slot that holds `base`, from comparing the two; only what differs is listed. `new` is
+    compiled over `base` and so holds every file of it, which makes it what the slot holds afterwards, active or not."""
+    before, after = describe(base), describe(new)
     out: dict[str, Any] = {}
 
     def differs(key: str, a: Any, b: Any) -> None:

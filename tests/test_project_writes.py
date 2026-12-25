@@ -10,9 +10,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import project as PJ
 from ko_bridge import server as srv
-from ko_bridge.ep133 import EP133, WriteNotVerified, checkpoint_kind
+from ko_bridge.ep133 import EP133, NotReloaded, WriteNotVerified, checkpoint_kind
 
-from .virtual_ep133 import EMPTY_PROJECT, flip_last_file, make_project
+from .virtual_ep133 import ALL_PADS, EMPTY_PROJECT, flip_last_file, make_project, over_active, sparse
 
 CURSOR, SONG = 7 + 99 * 6 + 3, 7 + 99 * 6 + 11        # offsets in the scenes member: the cursor byte, the song's length and entries
 HIT = {"pad": ".", "step": 0}
@@ -163,12 +163,12 @@ def test_the_account_reports_what_happened_and_not_what_was_asked(song):
 
 
 def test_the_account_is_of_what_the_slot_holds_after_the_write(song):
-    """The device keeps what an archive lacks, so nothing of that is lost."""
-    assert PJ.changes(song, EMPTY_PROJECT) == {"scenes": {"before": 3, "after": 3}}
+    assert PJ.changes(song, song) == {"scenes": {"before": 3, "after": 3}}
     account = PJ.changes(song, make_project(scenes=1, song=[1], current_scene=1, bpm=100.0))
     assert account == {"scenes": {"before": 3, "after": 1, "removed": [2, 3]}, "song": {"before": [3, 1, 2], "after": [1]},
                        "scene_cursor": {"before": 2, "after": 1}, "bpm": {"before": 126.0, "after": 100.0}}
-    assert set(PJ.describe(PJ.unpacked(song, make_project(scenes=1)))["patterns"]) == {f"{g}0{n}" for g in "ABCD" for n in (1, 2, 3)}
+    fewer = _compiled({"scenes": [{"patterns": {"A": 1}}]}, song)[0]
+    assert set(member_payloads(song)) <= set(member_payloads(fewer)), "a compiled archive holds every file of its base, so it is what the slot holds then"
 
 
 def test_whether_a_slot_holds_an_archive(song):
@@ -222,21 +222,65 @@ def test_a_differing_readback_takes_the_write_back(virtual_device, isolated):
 @pytest.mark.parametrize("change", [flip_last_file, lambda tar: tar[:-1] + b"\1", lambda tar: tar[: len(tar) // 2],
                                     lambda tar: build_archive([{"name": n, "payload": p} for n, p in member_payloads(tar).items() if n != "patterns/c09"])],
                          ids=["a byte of a file", "the end mark", "cut short", "a file missing"])
-def test_after_a_failed_check_the_previous_files_are_back_and_what_was_added_is_named(virtual_device, song, change):
-    virtual_device.projects[1] = song
-    virtual_device.alter_readback(project=1, change=change)
-    with pytest.raises(ToolError, match="read back differently.*every file of its previous archive again, verified.*still in it and may be damaged: patterns/c09") as ex:
-        srv.write_pattern(1, {"group": "C", "number": 9, "events": [HIT]}, bpm=99, wait=True)
-    files = member_payloads(virtual_device.projects[1])
-    assert set(files) - set(member_payloads(song)) == {"patterns/c09"} and {n: files[n] for n in member_payloads(song)} == member_payloads(song)
-    assert srv.list_checkpoints(1)[0]["path"] in str(ex.value) and "reload_project" not in virtual_device.names()
+def test_after_a_failed_check_the_previous_archive_is_back(virtual_device, song, change):
+    for active in (2, 1):
+        virtual_device.projects[1], virtual_device.active = song, active
+        virtual_device.alter_readback(project=1, change=change)
+        with pytest.raises(ToolError, match="read back differently.*The slot is back on its previous archive, verified") as ex:
+            srv.write_pattern(1, {"group": "C", "number": 9, "events": [HIT]}, bpm=99, wait=True)
+        assert virtual_device.projects[1] == song and "reload_project" not in virtual_device.names()
+        assert srv.list_checkpoints(1)[-1]["path"] in str(ex.value)
 
 
-def test_a_write_is_accepted_when_the_slot_holds_more_than_was_sent(virtual_device):
-    previous, tar = virtual_device.projects[1], make_project(scenes=2)
+def test_after_a_failed_check_the_pads_the_active_project_keeps_are_named(virtual_device):
+    ep, few = EP133(), sparse(make_project(scenes=1), "pads/a/p01", "patterns/a01")
+    path = ep.checkpoint_of(9, few, "few")
+    virtual_device.projects[9], virtual_device.active = few, 9
+    virtual_device.alter_readback(project=9)
+    with pytest.raises(WriteNotVerified, match="every file of its previous archive again, verified; pads.*the active project: pads/a/p02, .*restore_checkpoint.*takes it out"):
+        ep.write_project(9, make_project(scenes=2), "own")
+    assert set(member_payloads(virtual_device.projects[9])) == ALL_PADS | {"patterns/a01"}
+    seen = []
+    virtual_device.before("reload_project", lambda op: seen.append(virtual_device.projects[9]))
+    srv.restore_checkpoint(9, str(path))
+    assert seen[1] == few, "as the error says"
+
+
+def test_a_write_to_the_active_project_leaves_the_pads_it_lacks_and_nothing_else(virtual_device):
+    previous, tar = virtual_device.projects[1], sparse(make_project(scenes=2), "pads/a/p01", "patterns/a01", "patterns/a02")
+    virtual_device.active = 1
     r = EP133().write_project(1, tar, "own")
-    assert r["left_in_place"] == [f"patterns/{g}03" for g in "abcd"] and r["identical"] is False and "reload" in r
-    assert member_payloads(virtual_device.projects[1]) == {**member_payloads(previous), **member_payloads(tar)}
+    files, before = member_payloads(virtual_device.projects[1]), member_payloads(previous)
+    assert "patterns/a03" in before and set(files) == ALL_PADS | {"patterns/a01", "patterns/a02"}, "a pattern it lacks is gone"
+    assert files["pads/a/p10"] == before["pads/a/p10"] and files["pads/a/p01"] == member_payloads(tar)["pads/a/p01"]
+    assert set(r["left_in_place"]) == ALL_PADS - {"pads/a/p01"} and r["identical"] is False and "reload" in r
+    assert "project 1 is the active project, which always has a file for each of its 48 pads" == r["left_in_place_why"]
+
+
+def _with(tar: bytes, name: str) -> bytes:
+    """The archive with one more file."""
+    return tar[:-1024] + build_archive([{"name": name, "payload": bytes(4)}])
+
+
+@pytest.mark.parametrize("name", ["patterns/a03", "fx_settings"])
+def test_a_file_that_is_no_pad_may_not_stay_in_the_active_project_either(virtual_device, name):
+    previous, tar = virtual_device.projects[1], sparse(make_project(scenes=2), *ALL_PADS, "patterns/a01")
+    virtual_device.active = 1
+    virtual_device.alter_readback(project=1, change=lambda data: _with(data, name))
+    with pytest.raises(WriteNotVerified, match="read back differently.*back on its previous archive, verified"):
+        EP133().write_project(1, tar, "own")
+    assert virtual_device.projects[1] == previous and "reload_project" not in virtual_device.names()
+
+
+def test_a_write_to_a_slot_that_is_not_active_has_to_replace_it(virtual_device):
+    previous, tar = virtual_device.projects[1], sparse(make_project(scenes=2), "pads/a/p01", "patterns/a01")
+    r = EP133().write_project(1, tar, "own", reload=False)
+    assert r["identical"] is True and "left_in_place" not in r and "left_in_place_why" not in r and virtual_device.projects[1] == tar
+    virtual_device.projects[1] = previous
+    virtual_device.alter_readback(project=1, change=lambda data: over_active(previous, data))         # as if it were active
+    with pytest.raises(WriteNotVerified, match="read back differently.*back on its previous archive, verified"):
+        EP133().write_project(1, tar, "own")
+    assert virtual_device.projects[1] == previous and virtual_device.activations == []
 
 
 @pytest.mark.parametrize("fault", ["raises", "differs"])
@@ -316,8 +360,7 @@ def test_two_checkpoints_in_one_second_are_two_files_in_order(virtual_device, mo
     saved = ep.checkpoints(9)
     assert [Path(c["path"]).read_bytes() for c in saved] == [first, *archives[:3]] and [c["label"][-1] for c in saved] == list("zyxz")
     r = ep.restore_checkpoint(9)
-    assert r["restored_from"] == saved[-1]["path"] and _scenes(virtual_device.projects[9]) == _scenes(archives[2])
-    assert r["left_in_place"] == [f"patterns/{g}04" for g in "abcd"], "scene 4 is gone, its patterns are not"
+    assert r["restored_from"] == saved[-1]["path"] and virtual_device.projects[9] == archives[2]
 
 
 def test_a_clock_that_was_set_back_does_not_change_the_order(virtual_device, monkeypatch):
@@ -372,39 +415,160 @@ def test_a_restore_stays_at_the_state_before_the_last_write_until_there_is_a_new
     assert virtual_device.projects[1] == after_b
 
 
-def test_a_restore_puts_everything_back_and_names_what_was_added(virtual_device, song):
+def _added_to(project: int) -> None:
+    """A write that changes most of what a project has, and adds a pattern and a pad."""
+    srv.write_project(project, {"bpm": 90, "pads": [{"group": "A", "pad": ".", "slot": 600}, {"group": "D", "pad": "9", "slot": 1}], "scenes": [{"patterns": {"C": 9}}],
+                                "fx": {"type": "delay"}, "patterns": [{"group": "A", "number": 1, "events": [HIT, HIT]}, {"group": "C", "number": 9, "events": [HIT]}]}, wait=True)
+
+
+def test_a_restore_of_the_active_project_is_exact_and_leaves_it_active(virtual_device, song):
     virtual_device.projects[1] = song
-    srv.write_project(1, {"bpm": 90, "pads": [{"group": "A", "pad": ".", "slot": 600}], "scenes": [{"patterns": {"C": 9}}], "fx": {"type": "delay"},
-                          "patterns": [{"group": "A", "number": 1, "events": [HIT, HIT]}, {"group": "C", "number": 9, "events": [HIT]}]}, wait=True)
-    added = member_payloads(virtual_device.projects[1])["patterns/c09"]
+    _added_to(1)
+    assert virtual_device.active == 1 and "patterns/c09" in member_payloads(virtual_device.projects[1])
+    at_write = []
+    virtual_device.before("write_project_archive", lambda op: at_write.append((op.args["project"], virtual_device.active)))
+    done, reloads = len(virtual_device.operations), len(virtual_device.calls("reload_project"))
     r = srv.restore_checkpoint(1)
-    assert member_payloads(virtual_device.projects[1]) == {**member_payloads(song), "patterns/c09": added}
-    assert (r["changed"], r["identical"], r["left_in_place"]) == (True, False, ["patterns/c09"])
-    assert "holds every file the checkpoint held, with the same bytes" in r["note"] and "cannot remove files" in r["note"]
-    assert "no scene names the patterns among them, so they do not play" in r["note"] and "byte for byte" not in r["note"] and "still apply" not in r["note"]
-    done = len(virtual_device.calls("write_project_archive"))
+    assert virtual_device.projects[1] == song and virtual_device.active == 1 and at_write == [(1, 2)], "written while another project was active"
+    assert virtual_device.names()[done:] == ["read_project_archive", "get_metadata", "reload_project", "write_project_archive", "read_project_archive", "reload_project"]
+    assert virtual_device.calls("reload_project")[reloads:] == [{"project": 2, "cycle": False}, {"project": 1, "cycle": False}]
+    assert (r["changed"], r["identical"], r["active_project"]) == (True, True, 1) and "left_in_place" not in r
+    assert r["note"] == ("the slot holds exactly the checkpoint's archive, byte for byte; project 1 is active, as before "
+                         "(the device was switched to project 2 for the write and back)")
+    writes = len(virtual_device.calls("write_project_archive"))
     again = srv.restore_checkpoint(1)
-    assert (again["changed"], again["identical"], again["left_in_place"]) == (False, False, ["patterns/c09"]) and "nothing changed" in again["note"]
-    assert len(virtual_device.calls("write_project_archive")) == done
+    assert (again["changed"], again["identical"], again["active_project"]) == (False, True, 1) and "nothing changed" in again["note"]
+    assert len(virtual_device.calls("write_project_archive")) == writes and len(virtual_device.calls("reload_project")) == reloads + 2
 
 
-def test_restoring_the_empty_archive_does_not_claim_an_emptied_slot(virtual_device):
+def test_a_restore_of_another_project_is_exact_and_switches_nothing(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    srv.select_project(2)
+    done, activations = len(virtual_device.operations), list(virtual_device.activations)
+    r = srv.restore_checkpoint(1)
+    assert virtual_device.projects[1] == song and virtual_device.active == 2 and virtual_device.activations == activations
+    assert virtual_device.names()[done:] == ["read_project_archive", "get_metadata", "write_project_archive", "read_project_archive"]
+    assert (r["changed"], r["identical"], r["active_project"]) == (True, True, 2) and "left_in_place" not in r
+    assert r["note"] == "the slot holds exactly the checkpoint's archive, byte for byte; project 2 is active, as before"
+
+
+@pytest.mark.parametrize("active", [1, 2])
+def test_a_restore_that_reads_back_differently_is_taken_back_with_the_same_project_active(virtual_device, song, active):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    srv.select_project(active)
+    held = virtual_device.projects[1]
+    virtual_device.alter_readback(project=1)
+    with pytest.raises(ToolError, match="WriteNotVerified: project 1 read back differently.*back on its previous archive, verified") as ex:
+        srv.restore_checkpoint(1)
+    assert virtual_device.projects[1] == held and virtual_device.active == active
+    assert ("project 1 is active again" in str(ex.value)) is (active == 1) and "not reloaded" not in str(ex.value)
+    assert srv.restore_checkpoint(1)["changed"] is True and virtual_device.projects[1] == song and virtual_device.active == active
+
+
+def test_after_a_restore_that_was_cut_short_the_device_does_not_load_the_slot(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    virtual_device.interrupt_next("write_project_archive", keep=0.3)
+    with pytest.raises(ToolError, match=r"could not be finished and checked.*may hold a part of an archive.*project 2 is active now.*select_project\(1\) switches back once"):
+        srv.restore_checkpoint(1)
+    assert virtual_device.active == 2 and virtual_device.activations[-1] == 2
+    assert srv.restore_checkpoint(1)["identical"] is True and virtual_device.projects[1] == song and virtual_device.active == 2
+    srv.select_project(1)
+    assert virtual_device.projects[1] == song and virtual_device.active == 1
+
+
+def test_after_a_restore_that_could_not_be_taken_back_the_device_does_not_load_the_slot(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    virtual_device.alter_readback(project=1)
+    virtual_device.fail_next("write_project_archive", EPSysExError("the cable was pulled"), after=1)
+    with pytest.raises(ToolError, match="WriteNotVerified.*state of the slot is unknown.*project 2 is active now"):
+        srv.restore_checkpoint(1)
+    assert virtual_device.active == 2
+
+
+def test_an_interrupted_program_leaves_the_device_on_the_other_project(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    virtual_device.interrupt_next("write_project_archive", keep=0.3, error=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        EP133().restore_checkpoint(1)
+    assert virtual_device.active == 2
+
+
+def test_a_restore_is_not_written_when_the_device_cannot_be_switched_away(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    held, writes = virtual_device.projects[1], len(virtual_device.calls("write_project_archive"))
+    virtual_device.fail_next("reload_project", EPSysExError("timed out"))
+    with pytest.raises(ToolError, match="project 1 was not written, because the device could not be switched to project 2.*timed out.*project 1 is active again"):
+        srv.restore_checkpoint(1)
+    assert virtual_device.projects[1] == held and virtual_device.active == 1 and len(virtual_device.calls("write_project_archive")) == writes
+
+
+def test_a_restore_that_cannot_switch_back_says_so(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+    virtual_device.fail_next("reload_project", EPSysExError("timed out"), after=1)
+    with pytest.raises(ToolError, match=r"NotReloaded: project 1 was written and verified, but the device could not be switched back from project 2.*select_project\(1\)"):
+        srv.restore_checkpoint(1)
+    assert virtual_device.projects[1] == song and virtual_device.active == 2
+    srv.select_project(1)
+    _added_to(1)
+    held = virtual_device.projects[1]
+    virtual_device.alter_readback(project=1)
+    virtual_device.fail_next("reload_project", EPSysExError("timed out"), after=1)
+    with pytest.raises(ToolError, match=r"WriteNotVerified: project 1 read back differently.*verified.*could not be switched back from project 2.*select_project\(1\)"):
+        srv.restore_checkpoint(1)
+    assert virtual_device.projects[1] == held and virtual_device.active == 2
+
+
+def test_a_restore_is_not_exact_when_the_human_selects_the_project_during_it(virtual_device, song):
+    virtual_device.projects[1] = song
+    _added_to(1)
+
+    path = EP133().checkpoint_of(1, sparse(song, "pads/a/p01"), "one-pad")
+
+    def select(_op):
+        virtual_device.active = 1
+    virtual_device.before("write_project_archive", select)
+    with pytest.raises(ToolError, match="WriteNotVerified: project 1 read back differently"):
+        srv.restore_checkpoint(1, str(path))            # the pads it lacks are there, which is not what was asked for
+
+
+def test_restoring_a_checkpoint_of_an_empty_slot_empties_it(virtual_device):
     srv.write_project(9, {"patterns": [{"group": "C", "number": 1, "events": [HIT]}], "pads": [{"group": "C", "pad": ".", "slot": 600}]}, wait=True)
-    held = virtual_device.projects[9]
-    r = srv.restore_checkpoint(9)
-    assert virtual_device.projects[9] == held and len(virtual_device.calls("write_project_archive")) == 1
-    assert (r["changed"], r["identical"], r["left_in_place"]) == (False, False, list(member_payloads(held)))
-    assert "empty project, so it has no file to put back" in r["note"] and "not emptied" in r["note"] and "scenes still name 4 of the 4 patterns" in r["note"]
+    empty, = srv.list_checkpoints(9)
+    held, readbacks = virtual_device.projects[9], []
+    virtual_device.before("reload_project", lambda op: readbacks.append(virtual_device.projects[9]))
+    r = srv.restore_checkpoint(9)                                     # project 9 is active since the write
+    assert readbacks == [held, EMPTY_PROJECT] and r["identical"] is True and virtual_device.active == 9
+    assert set(member_payloads(virtual_device.projects[9])) == ALL_PADS and PJ.describe(virtual_device.projects[9])["pads"] == {}, "what the device adds to an active project"
+    assert "has files for 0 of the 48 pads; the device adds the others" in r["note"]
+    srv.select_project(2)
+    r = srv.restore_checkpoint(9, empty["path"])
+    assert virtual_device.projects[9] == EMPTY_PROJECT and r["identical"] is True and virtual_device.active == 2 and "of the 48 pads" not in r["note"]
 
 
-def test_a_restore_whose_scenes_name_a_pattern_nobody_has_is_refused(virtual_device, song):
+def test_a_write_can_be_asked_to_replace_the_slot(virtual_device):
+    tar = sparse(make_project(scenes=1), "pads/a/p01", "patterns/a01")
+    virtual_device.active = 1
+    seen = []
+    virtual_device.before("reload_project", lambda op: seen.append(virtual_device.projects[1]))
+    r = EP133().write_project(1, tar, "own", exact=True)
+    assert seen[1] == tar and r["identical"] and r["active_project"] == virtual_device.active == 1 and srv.list_checkpoints(1)[0]["path"] == r["checkpoint"]
+
+
+def test_a_restore_whose_scenes_name_a_pattern_it_lacks_is_refused(virtual_device, song):
     ep = EP133()
     path = ep.checkpoint_of(1, _patched(song, (_chunk(2) + 1, b"\x4d")), "bad")
-    with pytest.raises(ToolError, match=r"was not written: its scenes name patterns that neither it nor the slot holds \(patterns/b77\)"):
-        srv.restore_checkpoint(1, str(path))
-    assert virtual_device.calls("write_project_archive") == [] and virtual_device.debug_loop is None
     srv.write_pattern(1, {"group": "B", "number": 77, "events": [HIT]}, set_scene=False, wait=True)
-    assert srv.restore_checkpoint(1, str(path))["changed"] is True and virtual_device.debug_loop is None, "the slot has it now"
+    done = len(virtual_device.calls("write_project_archive"))
+    with pytest.raises(ToolError, match=r"was not written: its scenes name patterns it does not hold \(patterns/b77\)"):
+        srv.restore_checkpoint(1, str(path))            # that the slot has the pattern is no help: the restore would take it out
+    assert len(virtual_device.calls("write_project_archive")) == done and virtual_device.debug_loop is None
 
 
 def test_a_refused_write_does_not_move_what_a_restore_goes_back_to(virtual_device):
