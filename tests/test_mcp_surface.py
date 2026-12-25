@@ -6,6 +6,7 @@ import os
 import anyio
 import pytest
 from mcp import Client
+from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import config as C
@@ -74,6 +75,25 @@ def test_tool_list_is_typed_and_cached():
     assert pad["pad"]["enum"] == list(PJ.PAD_LABELS)
     assert (schema["properties"]["project"]["minimum"], schema["properties"]["project"]["maximum"]) == (1, 9)
     assert set(tools["human_steps"].input_schema["properties"]["topic"]["enum"]) == set(knowledge.HUMAN_STEPS)
+
+
+def test_leaving_out_the_output_schemas_changes_no_result(monkeypatch):
+    """The list says nothing about results; the results themselves, text and structured content, are what they are with the schemas."""
+    calls = [("get_guide", {"topic": "human"}), ("set_config", {"default_bpm": 96}), ("list_takes", {}), ("list_jobs", {}), ("list_labels", {})]
+
+    async def go():
+        async with Client(srv._server) as c:
+            listed = (await c.list_tools()).tools
+            return listed, [await c.call_tool(name, args) for name, args in calls]
+    C.write_json(C.file_path("takes", "pattern-1.json"), {"take_id": "pattern-1", "kind": "pattern"})
+    slim, results = anyio.run(go)
+    monkeypatch.setattr(srv._Server, "list_tools", MCPServer.list_tools)
+    full, as_before = anyio.run(go)
+    assert all(t.output_schema for t in full) and not any("output_schema" in t.model_fields_set for t in slim), "left out, not sent as null"
+    assert [r.content for r in results] == [r.content for r in as_before] and [r.structured_content for r in results] == [r.structured_content for r in as_before]
+    guide, config, *_ = results
+    assert guide.structured_content == {"result": guide.content[0].text} and config.structured_content == json.loads(config.content[0].text)
+    assert config.content[0].text == json.dumps(config.structured_content, indent=2), "the same JSON, byte for byte"
 
 
 def test_guides_and_human_steps_over_mcp():

@@ -115,7 +115,7 @@ Stems can be wide: the electric piano lost 3.7 dB when summed to mono. `mono_los
 with mono=False keeps the width.
 
 References: like=<the id of a library sound that is not a device slot, a take id, or the path of a WAV or MP3> makes a new
-piece that follows a clip. The clip is uploaded to Google. Documented: 3 to 307 seconds, purely instrumental (a detected voice is refused), about 30 seconds of
+piece that follows a clip: its tempo, feel and sound. The clip is uploaded to Google. Documented: 3 to 307 seconds, purely instrumental (a detected voice is refused), about 30 seconds of
 it are listened to for style, and a piece made this way can be edited only until the clip expires at Google, after 48 hours.
 Measured once, on 2026-12-24: a new piece came back at about 89 BPM for a clip at 90. Refused, each tried once: a solo drum break in
 the style of a groove, and isolating a stem of an uploaded clip. like and from_piece do not go together.

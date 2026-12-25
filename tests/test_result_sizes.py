@@ -159,6 +159,7 @@ def test_every_tool_answers_in_less_than_20000_characters(large, calls):
     assert set(calls) == anyio.run(names)
     results = _ask(*calls.items())
     assert [(name, r.content[0].text) for name, r in results if r.is_error] == []
+    assert [name for name, r in results if r.structured_content is None] == [], "also without an output schema in the list"
     sizes = {name: _size(r) for name, r in results}
     print("\n" + ", ".join(f"{name} {n}" for name, n in sorted(sizes.items(), key=lambda kv: -kv[1])))
     assert {name: n for name, n in sizes.items() if n >= LIMIT} == {}
