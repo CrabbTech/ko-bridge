@@ -160,6 +160,14 @@ def test_windows_payloads_and_cost():
     assert EMB.requests_needed([]) == 0
 
 
+def test_the_price_is_googles():
+    """$0.00016 for a second of audio and $0.20 for a million tokens of text, written out here and not taken from the code."""
+    assert EMB.estimate(100.0)["usd_estimate"] == 0.016
+    assert EMB.estimate(3600.0)["usd_estimate"] == 0.576, "an hour of audio"
+    assert EMB.estimate(0.0, texts=25_000)["usd_estimate"] == 0.20, "a short text counts as 40 tokens"
+    assert "$0.00016 per audio second" in EMB.estimate(1.0)["basis"] and "$0.00016 per audio second" in srv.get_guide("library")
+
+
 def test_corpus_plan_build_and_staleness(home, never_online):
     lib = L.Library()
     items = EMB.corpus(lib)

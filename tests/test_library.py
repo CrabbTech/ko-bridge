@@ -5,6 +5,7 @@ import os
 import numpy as np
 import pytest
 import soundfile as sf
+from mcp.server.mcpserver.exceptions import ToolError
 
 from ko_bridge import config as C
 from ko_bridge import library as L
@@ -84,6 +85,102 @@ def test_import_then_load_and_delete(virtual_device, isolated, tmp_path):
     assert os.path.realpath(wav).startswith(os.path.realpath(isolated) + os.sep)
     assert srv.forget_sound(rid, delete_file=True)["file_deleted"] and not os.path.exists(wav)
     assert L.Library().records == {}
+
+
+# ----------------------------------------------------------------------------- what is kept, what is deleted, what is measured
+
+@pytest.mark.parametrize("where", ["elsewhere", "beside the library, its name beginning alike", "through ..", "through a link"])
+def test_forget_never_deletes_a_file_outside_the_library(isolated, tmp_path, where):
+    library = C.folder("library")
+    wav_folder = C.folder("library", "wav")
+    mine = {"elsewhere": tmp_path / "my-recordings", "beside the library, its name beginning alike": isolated / "library-of-mine"}.get(where, tmp_path / "my-recordings") / "take.wav"
+    mine.parent.mkdir()
+    sf.write(str(mine), tone(220, 0.2, 48000), 48000, subtype="PCM_16")
+    before = mine.read_bytes()
+    path = str(mine)
+    if where == "through ..":
+        path = os.path.join(wav_folder, os.path.relpath(mine, wav_folder))
+        assert path.startswith(library + os.sep), "it looks like a path inside"
+    elif where == "through a link":
+        os.symlink(mine.parent, os.path.join(wav_folder, "linked"))
+        path = os.path.join(wav_folder, "linked", "take.wav")
+    lib = L.Library()
+    lib.add_pcm("wav-mine", pcm16(tone(220, 0.2, 48000)), 48000, 1, "my take", None, {"kind": "import", "path": path})
+    lib.save()
+    out = srv.forget_sound("wav-mine", delete_file=True)
+    assert mine.exists() and mine.read_bytes() == before, "the human's own file is untouched"
+    assert out["file_deleted"] is False and L.Library().get("wav-mine") is None, "only the record goes, and the result says so"
+
+
+def test_forgetting_an_import_leaves_the_file_it_was_copied_from(tmp_path):
+    original = _hit(tmp_path)
+    rid = srv.import_sounds([original])["sounds"][0]["id"]
+    copy = L.Library().get(rid)["source"]["path"]
+    assert srv.forget_sound(rid, delete_file=True)["file_deleted"]
+    assert os.path.exists(original) and not os.path.exists(copy)
+
+
+def _band_noise(low_hz: int, high_hz: int, seconds: float = 0.3, decay: float = 0.05) -> np.ndarray:
+    """Decaying noise with the same energy at every frequency from low_hz to high_hz and none outside, so its middle is their mean."""
+    t = np.arange(int(seconds * 48000)) / 48000
+    phases = np.random.default_rng(2).uniform(0, 2 * np.pi, (high_hz - low_hz) // 20)
+    x = sum(np.sin(2 * np.pi * (low_hz + 20 * i) * t + p) for i, p in enumerate(phases)) * np.exp(-t / decay)
+    return 0.8 * x / np.max(np.abs(x))
+
+
+def test_a_sound_whose_name_says_nothing_is_a_kick_or_a_snare_by_its_measurements(tmp_path):
+    sf.write(str(tmp_path / "aa.wav"), tone(55, 0.3, 48000, decay=0.05), 48000, subtype="PCM_16")
+    sf.write(str(tmp_path / "ab.wav"), _band_noise(500, 3500), 48000, subtype="PCM_16")
+    thump, crack = srv.import_sounds([str(tmp_path / "aa.wav"), str(tmp_path / "ab.wav")])["sounds"]
+    assert (thump["category"], thump["label_source"]) == ("kick", "guessed"), "a short 55 Hz thump"
+    assert (crack["category"], crack["label_source"]) == ("snare", "guessed"), "a short burst of noise around 2 kHz"
+    assert [s["id"] for s in srv.search_sounds(labels=["kick"])["sounds"]] == [thump["id"]]
+
+
+def test_a_sound_whose_name_says_nothing_is_a_kick_or_a_snare_by_its_bank(isolated):
+    lib = L.Library()
+    for slot in (1, 99, 100, 199):
+        lib.add_pcm(f"slot-{slot:03d}", pcm16(tone(300, 0.2)), 46875, 1, "aa", slot, {"kind": "device"})
+    assert {slot: lib.get(slot)["category"] for slot in (1, 99, 100, 199)} == {1: "kick", 99: "kick", 100: "snare", 199: "snare"}
+
+
+@pytest.mark.parametrize("hz, midi, pitch_class, shown", [(440.0, 69, "A", "A4"), (55.0, 33, "A", "A1"), (246.94, 59, "B", "B3"), (261.63, 60, "C", "C4")])
+def test_the_measured_note_is_the_tones_own(tmp_path, hz, midi, pitch_class, shown):
+    path = str(tmp_path / "aa.wav")
+    sf.write(path, tone(hz, 0.6, 48000), 48000, subtype="PCM_16")
+    row = srv.import_sounds([path])["sounds"][0]
+    f = srv.describe_library_sound(row["id"])["features"]
+    assert f["midi_note"] == pytest.approx(midi, abs=0.2) and f["pitch_class"] == pitch_class, "the number and the name are the same note"
+    assert row["pitch"].startswith(f"{shown} (")
+
+
+def test_a_new_tag_joins_the_ones_a_sound_has(lib):
+    srv.tag_sound("111", add=["jungle", "Dusty "])
+    srv.tag_sound("111", add=["for the intro"])
+    assert L.Library().get(111)["user_tags"] == ["dusty", "for the intro", "jungle"]
+    srv.tag_sound("111", add=["last"], remove=["dusty"])
+    assert L.Library().get(111)["user_tags"] == ["for the intro", "jungle", "last"], "only what is named goes"
+
+
+def test_different_files_are_different_sounds_and_the_same_file_twice_is_one(tmp_path):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for name, hz in (("aa", 220), ("ab", 330)):                      # the same length, so the files begin with the same 44 bytes
+        sf.write(str(folder / f"{name}.wav"), tone(hz, 0.2, 48000), 48000, subtype="PCM_16")
+    assert (folder / "aa.wav").read_bytes()[:44] == (folder / "ab.wav").read_bytes()[:44]
+    rows = srv.import_sounds([str(folder)])["sounds"]
+    assert len({r["id"] for r in rows}) == 2 and len(L.Library().records) == 2
+    for row, hz in zip(rows, (220, 330)):
+        assert srv.describe_library_sound(row["id"])["features"]["f0_hz"] == pytest.approx(hz, abs=2), "each record is about its own file"
+    assert srv.import_sounds([str(folder / "ab.wav")])["sounds"][0]["id"] == rows[1]["id"] and len(L.Library().records) == 2
+
+
+@pytest.mark.parametrize("tool", [lambda path: srv.import_sounds([path]), srv.extract_sounds], ids=["import_sounds", "extract_sounds"])
+def test_a_file_that_does_not_exist_is_an_error_and_no_sound(tmp_path, tool):
+    missing = str(tmp_path / "missing.wav")
+    with pytest.raises(ToolError, match="missing.wav"):
+        tool(missing)
+    assert L.Library().records == {} and not os.path.exists(missing)
 
 
 @pytest.mark.device

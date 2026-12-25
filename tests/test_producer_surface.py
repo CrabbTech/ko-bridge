@@ -4,6 +4,7 @@ trim default of a pad, and what a client sees when Lyria is unavailable. Nothing
 import base64
 import io
 import json
+from types import SimpleNamespace
 
 import anyio
 import numpy as np
@@ -87,6 +88,56 @@ def test_without_a_key_lyria_raises_and_the_critique_says_no_model(no_key, tmp_p
         assert set(result) == {"model", "note", "dsp"} and {"bands_dbfs", "warnings"} <= set(result["dsp"]["spectral_mix"]), "measurements and warnings"
         assert not set(GP.GeminiAudioCritique.model_fields) & set(json.dumps(result).replace('"', " ").split()), "and no advice"
     assert GP.no_model_note(False) == GP.NO_MODEL_REQUESTED_NOTE
+
+
+@pytest.fixture
+def google(monkeypatch, no_key):
+    """Stands in for Google's client: what it was made with (`keys`) and what it was sent (`sent`)."""
+    seen = SimpleNamespace(keys=[], sent=[])
+    answer = GP.GeminiAudioCritique(overall_score=70, timing_tightness_score=80, groove_assessment="steady", spectral_balance_assessment="dark",
+                                    swing_recommendation=0.54, snare_pocket_ticks=4, next_scene_variation_idea="drop the kick")
+
+    class Client:
+        def __init__(self, api_key=None, **_options):
+            seen.keys.append(api_key)
+            self.models = self
+
+        def generate_content(self, **request):
+            seen.sent.append(request)
+            return SimpleNamespace(text=answer.model_dump_json())
+    monkeypatch.setattr(genai, "Client", Client)
+    return seen
+
+
+@pytest.mark.parametrize("environment, used", [
+    ({"GEMINI_API_KEY": "the-gemini-key", "GOOGLE_API_KEY": "the-google-key"}, "the-gemini-key"),
+    ({"GEMINI_API_KEY": "the-gemini-key"}, "the-gemini-key"),
+    ({"GOOGLE_API_KEY": "the-google-key"}, "the-google-key"),
+])
+def test_the_key_named_for_the_bridge_comes_first(google, monkeypatch, environment, used):
+    """GEMINI_API_KEY is the one the guides name and the human puts in secrets.env; the other may belong to something else and pay for it."""
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    GP._get_client()
+    GP._get_client(api_version="v1beta", timeout_s=5)
+    GP._get_client("a-key-passed-in")
+    assert google.keys == [used, used, "a-key-passed-in"]
+
+
+def test_a_recording_leaves_the_computer_only_when_the_caller_lets_it(google, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "the-gemini-key")
+    wav, _sr = _wav_bytes()
+    path = C.file_path("takes", "take-1.wav")
+    with open(path, "wb") as f:
+        f.write(wav)
+    C.write_json(C.file_path("takes", "take-1.json"), {"take_id": "take-1", "wav": path})
+    kept_here = srv.critique_take("take-1", use_gemini=False)
+    assert google.sent == [] and google.keys == [], "nothing was sent and no connection was made, although there is a key"
+    assert kept_here["model"] == "dsp-spectral-critic" and "critique" not in kept_here and "as asked" in kept_here["note"]
+    heard = srv.critique_take("take-1", target_vibe="a slow, dusty beat")
+    assert len(google.sent) == 1 and heard["model"] == "gemini-3.1-pro-preview" and heard["critique"]["overall_score"] == 70
+    audio, question = google.sent[0]["contents"]
+    assert audio.inline_data.data == wav and "a slow, dusty beat" in question, "with leave, it is this recording that goes"
 
 
 def test_error_text_never_carries_the_key(monkeypatch):
