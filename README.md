@@ -13,13 +13,13 @@ Each server binds only its own MIDI ports and audio device, so both can run side
 
 | Area | Tools |
 |---|---|
-| Orientation | `get_status` (connection, active project, today's spend, sounds without a vector), `get_guide` (quickstart, device, project, library, sampling, human, manual), `search_manual`, `human_steps`, `set_config` |
+| Orientation | `get_status` (connection, active project, today's spend, sounds without a vector), `get_guide` (quickstart, device, project, library, sampling, listening, human, manual), `search_manual`, `human_steps`, `set_config` |
 | Sounds on the device (slots 1-999, 128 MB) | `list_sounds` (in pages), `describe_sound`, `audition_sound`, `upload_sound` (any WAV, converted and byte-verified), `upload_sounds` (a crate, as a job), `load_sound` (from the library, a take or a WAV, whole or a stretch, and onto a pad in the same call), `delete_sound`. Replacing or deleting a sound needs an acknowledgement string, and what the slot held is copied into the library first |
 | The library on this computer | `library_status`, `search_sounds` (words, labels, measured features; `semantic=True` ranks by meaning with Gemini Embedding 2), `find_similar_sounds` (by example: a slot, a take, a WAV, a window of one, or words), `list_labels`, `describe_library_sound`, `tag_sound`, `import_sounds`, `extract_sounds` (cut a recording into single sounds and index each), `forget_sound`, `sync_library`, `rebuild_library` |
 | Making sounds | `generate_sounds` (any sound from a description, with Lyria 4: a paid call), `chop_sample` (a loop, or a window of a longer file, across up to 12 pads of one group from a single sample slot via trim start + length, choke, the turnaround reversed) |
 | Projects (slots 1-9) | `describe_project` (a summary; full patterns and pads on request), `write_project` (pads, patterns, fader lanes, scenes, song, BPM, FX, compressor and sidechain from a typed spec, compiled over the slot's current archive), `assign_pads` (whole pads, or single fields with `keep_unset`), `write_pattern`, `select_project`, `list_checkpoints`, `restore_checkpoint`, `backup_device` |
 | Playing and listening | `play_notes` (live pads with measured latency), `play_pattern` (MIDI START + clock, records and grades onsets against the grid), both with live bend, vibrato, sustain and effect knobs, `render_song` (a whole song, scene by scene, into one WAV), `record_audio`, `panic` (silence) |
-| Takes | `list_takes`, `get_take`, `measure_take`, `critique_take` (measurements, and with `GEMINI_API_KEY` Gemini 3.1 Pro listens to the recording), `vibe_distance` (how far a take, per song position, sits from descriptions or reference audio in Gemini Embedding 2's space) |
+| Takes | `list_takes`, `get_take`, `measure_take`, `critique_take` (measurements, and with `GEMINI_API_KEY` Gemini 3.1 Pro listens to the recording), `listen` (what a model hears in a take, a library sound or a file: an opinion, often wrong on single drum hits), `vibe_distance` (how far a take, per song position, sits from descriptions or reference audio in Gemini Embedding 2's space) |
 | Jobs | `job_status`, `list_jobs`, `cancel_job` |
 
 Every project write is checkpointed, read back and compared file by file, byte for byte (the device may list the files in another
@@ -47,7 +47,7 @@ uv sync --extra gemini            # google-genai for the Lyria 4 and Gemini tool
 ```
 
 Files live under `~/Music/ko-bridge` (`KO_BRIDGE_HOME`): `backups/`, `backups/checkpoints/`, `takes/`, `library.json`,
-`config.json`, `spend.jsonl` (what generated sounds cost), `library/` (the index, imported WAVs, the vector store).
+`config.json`, `spend.jsonl` (what generated sounds and listening cost), `library/` (the index, imported WAVs, the vector store).
 Secrets go in `secrets.env` there (KEY=VALUE
 lines, read into the environment at server start without overriding what is already set), never in the repo and never
 from another project's folder.
@@ -99,10 +99,11 @@ uses it. `get_guide("library")` tells the model when to use features, meaning or
 
 ## What costs money
 
-`generate_sounds` (about $0.10 a request, under the daily limit); `search_sounds(semantic=True)`, `find_similar_sounds` and
+`generate_sounds` (about $0.10 a request); `listen` (a fraction of a cent to about a cent); `critique_take` unless `use_gemini=False` (one
+Gemini request with the recording, a few cents); `search_sounds(semantic=True)`, `find_similar_sounds` and
 `vibe_distance` for whatever has no stored vector or cached query (a fraction of a cent, about a cent for a minute of audio);
-`critique_take` unless `use_gemini=False` (one Gemini request with the recording); and `scripts/embed_sounds.py`. The daily limit counts the
-Lyria requests only. All of them need `GEMINI_API_KEY`, and without it nothing is sent.
+and `scripts/embed_sounds.py`. The daily limit counts every request the bridge makes for music or listening, the first three; what is
+embedded, queries included, is not counted. All of them need `GEMINI_API_KEY`, and without it nothing is sent.
 
 ## The manual
 

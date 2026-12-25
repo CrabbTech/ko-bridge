@@ -1,7 +1,8 @@
 """Where ko-bridge keeps its files, and the few facts about the device the protocol cannot read (set by the human).
 
 KO_BRIDGE_HOME (default ~/Music/ko-bridge) holds backups/, backups/checkpoints/, takes/, library.json, config.json and
-spend.jsonl, the ledger of paid music-generation requests that daily_spend_limit_usd is checked against.
+spend.jsonl, the ledger of paid requests for music and for listening that daily_spend_limit_usd is checked against (embedding
+queries are not in it).
 Secrets live in secrets.env there (KEY=VALUE lines) and never in the repo: load_secrets reads them into the environment
 at server start and never logs a value. ko-bridge reads nothing from any other project's folder.
 """
@@ -102,7 +103,7 @@ class Config:
     midi_hint: str = "EP-133"
     audio_hint: str = "EP-133"
     latency_ms: float = 3.5              # note-on to USB audio onset, measured 2026-10-16
-    daily_spend_limit_usd: float = 2.0   # paid music generation per day; the human edits config.json to change it, no tool does
+    daily_spend_limit_usd: float = 2.0   # paid requests for music and listening per day; the human edits config.json to change it, no tool does
     notes: dict = field(default_factory=dict)
 
     @classmethod

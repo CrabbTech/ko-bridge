@@ -109,7 +109,8 @@ measured below was not judged by ear, and all of it is from one 45 s groove of d
 - edit="add", brief="a warm electric bass guitar line that locks to the kick drum": the piece with one more part. Accepted
   once: the drums were kept, but little was added in the low end, so check that the new part can be heard.
 Drums alone do not work so far: seven wordings that would have left only the drums of a piece were refused, one of them the
-removal of the last other instrument. Generate drums on their own, as a new piece with kind="hits" or "loop". bpm, bars, key, seconds and vocals belong to new pieces and are errors with edit.
+removal of the last other instrument. Generate drums on their own, as a new piece with kind="hits" or "loop", and check what
+came back: a piece asked for as a solo drum break on 2026-12-24 turned out to have a bass and more in it. bpm, bars, key, seconds and vocals belong to new pieces and are errors with edit.
 Stems can be wide: the electric piano lost 3.7 dB when summed to mono. `mono_loss_db` says it for every piece, and load_sound
 with mono=False keeps the width.
 

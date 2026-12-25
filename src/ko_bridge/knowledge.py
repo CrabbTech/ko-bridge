@@ -7,7 +7,7 @@ import unicodedata
 
 from . import config as C
 from . import gemini_producer as GP
-from . import sampling
+from . import listening, sampling
 
 REFERENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docs", "reference")
 MANUAL_FILE = "ep-133-guide.txt"
@@ -40,8 +40,8 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    scene= it plays the scene under the scene cursor.
    render_song(n) records the whole song, scene by scene, into one WAV with nobody at the device. record_audio records
    what the human plays. Apart from the clock setting nobody has to arm or time anything at the device.
-8. Judge it. measure_take has the numbers, critique_take the spectral balance and, with a key, a model's opinion. The
-   human's ears outrank both: give them the WAV path of the take, or play it to them, and ask.
+8. Judge it. measure_take has the numbers, critique_take the spectral balance and, with a key, a model's opinion; listen asks a
+   model what it hears (get_guide("listening") says how far to believe it). The human's ears outrank them all: give them the WAV path of the take, or play it to them, and ask.
 
 Rules of thumb, measured on the device:
 - Put every event on a multiple of 4 ticks (a 16th step is 24). The Mac's clock ticks 24 times a beat, once every 4 ticks,
@@ -54,11 +54,13 @@ Rules of thumb, measured on the device:
   expected_events in the result.
 
 What costs money (all of it needs GEMINI_API_KEY; get_status says whether it is set):
-- generate_sounds: about ${GP.LYRIA_PRICE_USD:.2f} a request. This is what the daily limit covers; get_status shows today's spend and the limit.
+- generate_sounds: about ${GP.LYRIA_PRICE_USD:.2f} a request.
+- listen: a fraction of a cent to about a cent, by the length of the audio and the model.
+- critique_take sends the recording to Google with every call; a few cents, by its length. With use_gemini=False it only
+  measures and sends nothing.
+  The daily limit covers these three together; get_status shows today's spend and the limit.
 - search_sounds(semantic=True), find_similar_sounds and vibe_distance send what has no stored vector to Google: a fraction of
   a cent for words or a short sound, about a cent for a minute of audio. Not counted in the limit.
-- critique_take sends the recording to Google with every call; billed by its length, not counted in the limit. With
-  use_gemini=False it only measures and sends nothing.
 
 What the bridge protects, and what it does not:
 - Every project write saves the slot as a checkpoint first and is read back; when that differs, the previous archive is put
@@ -228,10 +230,46 @@ measure_take the timing against the grid; vibe_distance the character: distance 
 it is a song, to references you choose, in words ("1990s Bristol trip hop, dusty and slow") or as audio (a reference WAV, an
 earlier take). Read distances relatively: which reference is nearest, which position drifts, how the second version moved
 against the first with the same references. Spectral numbers answer mix questions (dull top, thin sub); distances answer
-whether it sounds like the brief. None of them replaces listening: critique_take is the only tool that hears the audio, and it
-can be wrong, so give the human the take's WAV path (get_take) and ask."""
+whether it sounds like the brief. None of them replaces listening. critique_take and listen
+have a model hear the audio, and it can be wrong (get_guide("listening")), so give the human the take's WAV path (get_take) and ask."""
 
-GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE,
+LISTENING = f"""Asking a model that hears: listen(sound) sends a library sound, a take or a WAV or MP3 (at most 30 s of it) to one of
+Google's models and returns what it says it hears. With question= it answers that in words; without, `heard` has a description,
+the instruments, a kind (for a single sound) and whether it is pitched. `evidence` says what was sent: 16 kHz mono, so nothing above
+8 kHz and nothing about stereo can be judged from it. No answer is stored, and none changes the library.
+
+Ask when
+- you want to know what plays in a generated piece, a take or a stretch of one (start_s, seconds);
+- you want words for the character of a pitched sound;
+- the measurements leave several candidates and you need a tie-break.
+Do not ask
+- what a drum hit is that already has a name: the name is right more often. `disagrees_with_name` in a result says when the two differ;
+- whether a part can be heard in a mix, without measuring it as well (critique_take with use_gemini=False has the four bands).
+
+How far to believe it, measured on 2026-12-25. Three models got the same audio: gemini-3.8-flash, gemini-4-hydrogen (the default)
+and gemini-4-carbon.
+- 30 one-shots from the factory banks, five each of kick, snare, hat, perc, bass and melodic. The kind fitted the bank for 11, 16
+  and 14 of the 30, in that order. Kicks: 1, 1 and 0 of 5. Hats: 1, 4 and 2 of 5. Bass: 2, 3 and 5 of 5. Named kicks came back as
+  "snare" and "bass", a closed hat as "snare" and "clap". (Three of the five sounds in the kick bank had no telling name, so that
+  count is the least sure.) Every answer was a fluent, confident sentence, and the three often disagreed.
+- Eight pieces of 30 s. They told a solo bass, a solo electric piano and a full groove apart, except that the cheapest heard a drum
+  groove in the solo bass. All three heard a "deep bassline" in a piece from which the bass had been removed, where a measurement
+  shows the sustained low end gone. All three heard a bass and keys in a piece that had been asked for as a solo drum break, and
+  there a measurement agreed with them and not with the request. All three heard a guitar in what had been asked for as Rhodes
+  stabs; nobody has settled that one.
+So it is one more opinion, right more often about what plays in a piece than about what a single drum hit is, and it does not say
+when it cannot tell. Set it beside the name, the labels and the measurements, and let the human's ears decide.
+
+What it costs, by the tokens Google counted: about $0.0003, $0.0022 and $0.0028 for a one-shot and $0.0014, $0.0038 and $0.0064 for
+30 s, at rates read on {listening.PRICING_CHECKED}. The median wait for a one-shot was 2.8, 2.1 and 6.3 s. It counts toward the human's daily limit, also
+when the answer is not `usable` (cut off, or not in the form asked for); silence is not sent. The default was the best of the three
+on drums, cheaper and quicker than gemini-4-carbon, which was the best on bass (model= chooses another). The difference between
+those two is within what 30 sounds can show.
+
+critique_take is the older and narrower tool: another model hears a whole take and answers with scores and suggested changes against
+a target vibe. How well that one hears was not measured. For an open question, use listen."""
+
+GUIDES = {"quickstart": QUICKSTART, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE, "listening": LISTENING,
           "human": "Topics for human_steps: " + ", ".join(sorted(HUMAN_STEPS))}
 
 

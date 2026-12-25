@@ -29,7 +29,7 @@ from . import chopper as CH
 from . import config as C
 from . import embeddings as EMB
 from . import gemini_producer as GP
-from . import knowledge, player
+from . import knowledge, listening, player
 from . import library as L
 from . import project as PJ
 from . import sampling as S
@@ -50,7 +50,8 @@ as a checkpoint first, is read back, and is undone if it differs; restore_checkp
 before the last write, briefly switching the device to another project if it is the active one. Checkpoints do not hold
 sounds: what a sound slot held is copied into the library before it is replaced or deleted. play_notes plays pads live;
 play_pattern records the scene under the scene cursor, or the one you name, and grades it against the grid, which needs the device
-set to receive MIDI clock (human_steps("midi_clock_in")). panic silences the device. Anything longer than about 25 s
+set to receive MIDI clock (human_steps("midi_clock_in")). listen asks a model that hears about a sound or a take, for an
+opinion that is often wrong about single drum hits: get_guide("listening"). panic silences the device. Anything longer than about 25 s
 comes back at once as a job: poll job_status(job_id) and send no other device calls meanwhile. System settings cannot be
 read or written over USB: human_steps gives the key presses, and search_manual searches the device's own guide."""
 
@@ -118,7 +119,7 @@ Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
 PeakDbfs = Annotated[float | None, Param(le=0, description="peak-normalise to this dBFS; None keeps the level")]
-GuideTopic = Literal["quickstart", "device", "project", "library", "sampling", "human", "manual"]
+GuideTopic = Literal["quickstart", "device", "project", "library", "sampling", "listening", "human", "manual"]
 HumanStepTopic = Literal[tuple(sorted(knowledge.HUMAN_STEPS))]
 MidiClock = Literal["unknown", "off", "in", "out"]
 
@@ -302,7 +303,7 @@ def _wav_to_pcm(path: str, samplerate: int, mono: bool, normalize_dbfs: float | 
 @mcp.tool(annotations=RO)
 def get_status() -> dict[str, Any]:
     """Connection state of the EP-133, what the human has told the bridge about its settings, the active project, how full the
-    sound slots are, running jobs, recent takes, what was spent today on generated sounds, and how many library sounds
+    sound slots are, running jobs, recent takes, what was spent today on generated sounds and listening, and how many library sounds
     semantic search cannot find yet. Call this first."""
     cfg = _cfg()
     ports, unusable = _ports(cfg)
@@ -336,10 +337,10 @@ def get_status() -> dict[str, Any]:
     secrets = C.load_secrets()
     out["gemini"] = {"api_key": "set" if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "missing",
                      "secrets_file": secrets.get("file"), "lyria_model": GP.LYRIA_MODEL, "embedding_model": EMB.MODEL,
-                     "note": "generate_sounds, find_similar_sounds and vibe_distance need the key; without it search_sounds(semantic=True) answers by words "
+                     "note": "generate_sounds, listen, find_similar_sounds and vibe_distance need the key; without it search_sounds(semantic=True) answers by words "
                              "and critique_take with the measurements alone"}
     out["spending"] = {"today_usd": round(C.spend_today(), 2), "daily_limit_usd": cfg.daily_spend_limit_usd,
-                       "note": "generate_sounds is what is counted and limited; only the human changes the limit, in config.json"}
+                       "note": "generate_sounds, listen and critique_take are counted and limited, embedded queries are not; only the human changes the limit, in config.json"}
     try:
         idx = EMB.index_status()
         out["embedding_index"] = {k: idx.get(k) for k in ("exists", "items", "built", "stale", "missing", "changed") if idx.get(k) is not None}
@@ -354,7 +355,7 @@ def get_status() -> dict[str, Any]:
 
 @mcp.tool(annotations=RO)
 def get_guide(topic: GuideTopic = "quickstart", section: str | None = None) -> str:
-    """Reference: quickstart (from an idea to a beat, and what costs money), device (what was measured on a real EP-133), project (the write_project spec), library (finding sounds: measured features, meaning, examples; judging a take), sampling (generate_sounds: any sound from a description), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
+    """Reference: quickstart (from an idea to a beat, and what costs money), device (what was measured on a real EP-133), project (the write_project spec), library (finding sounds: measured features, meaning, examples; judging a take), sampling (generate_sounds: any sound from a description), listening (listen: when to ask a model that hears, and how far to believe it), human (the human_steps topics), manual (Teenage Engineering's own guide, if fetched locally: its contents, or with section= one page or section of it)."""
     return knowledge.guide(topic, section)
 
 
@@ -1495,7 +1496,7 @@ def critique_take(
     target_vibe: str = "Houston Chop & Screw beat with warm sub-bass, crisp snare pocket, and smooth sample chops",
     use_gemini: bool = True,
 ) -> dict[str, Any]:
-    """Measure a recorded take: 4-band balance (sub, low, mid, high), crest factor, clipping, warnings, and its timing grade. With GEMINI_API_KEY set this also sends the recording to Google, where `gemini-3.1-pro-preview` listens to it and returns a critique against `target_vibe` with suggested changes: a paid request, and an opinion that can be wrong. Without the key, or with use_gemini=False, nothing is sent and the measurements come back alone."""
+    """Measure a recorded take: 4-band balance (sub, low, mid, high), crest factor, clipping, warnings, and its timing grade. With GEMINI_API_KEY set this also sends the recording to Google, where `gemini-3.1-pro-preview` listens to it and returns a critique against `target_vibe` with suggested changes: a paid request of a few cents under the daily limit, and an opinion that can be wrong. Without the key, or with use_gemini=False, nothing is sent and the measurements come back alone."""
     info = _take(take_id)
     return GP.critique_take_with_gemini(
         wav_path=info["wav"],
@@ -1503,6 +1504,17 @@ def critique_take(
         target_vibe=target_vibe,
         use_gemini=use_gemini,
     )
+
+
+@mcp.tool(annotations=RO_GOOGLE)
+def listen(sound: str, question: Annotated[str | None, Param(min_length=1, max_length=listening.MAX_QUESTION, description="left out, the model describes what it hears")] = None,
+           start_s: Annotated[float | None, Param(ge=0, description="where the stretch to hear starts")] = None,
+           seconds: Annotated[float | None, Param(ge=listening.MIN_SECONDS, le=listening.MAX_SECONDS, description="how long it is; left out, to the end, at most 30 s")] = None,
+           model: Literal[listening.MODELS] | None = None, wait: bool | None = None) -> dict[str, Any]:
+    """Ask a model that hears what is in a sound: a library sound (a slot number or id), a take id, or the path of a WAV or MP3. The audio is sent to Google, for a fraction of a cent to about a cent under the human's daily limit, and nothing is written to the library. The answer is one more opinion, better on what plays in a piece than on single drum hits, about which it is often wrong: get_guide("listening")."""
+    def work(_job: Job | None) -> dict[str, Any]:
+        return listening.listen(sound, question, start_s=start_s, seconds=seconds, model=model)
+    return _run_or_job("listen", "listen", 8.0, wait, work)
 
 
 # ------------------------------------------------------------------ jobs

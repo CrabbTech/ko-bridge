@@ -5,7 +5,8 @@
   `sampling.generate_sounds` cuts library sounds from it. Nothing stands in for it: without a key, without the `gemini`
   extra, or on a failed request it raises, because the library rule is real samples only (no synthesized audio, ever).
 - `critique_take_with_gemini`: the recorded take WAV plus a 4-band DSP report sent to `gemini-3.1-pro-preview` for a
-  structured critique; without a key the measurements come back alone, labelled (`model` = "dsp-spectral-critic").
+  structured critique, held to the daily limit and counted in the ledger as well; without a key the measurements come back alone,
+  labelled (`model` = "dsp-spectral-critic").
 
 GEMINI_API_KEY comes from the environment: `config.load_secrets` fills it from ~/Music/ko-bridge/secrets.env at server
 start, and `_api_key` calls it again so scripts and tests find the key too. A failed cloud
@@ -29,6 +30,11 @@ from . import config as C
 from .project import Group, PadLabel
 
 GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
+GEMINI_PRO_RATES = (2.0, 12.0)       # US dollars per million tokens in and out, as the sibling project read them on Google's pricing page on 2026-12-22
+AUDIO_TOKENS_PER_SECOND = 32         # with CRITIQUE_TOKENS_OUT, what a critique is taken to cost where Google does not say
+CRITIQUE_TOKENS_OUT = 1500
+CRITIQUE_BELIEVE_IT = ("One model's opinion, to set beside the measurements in dsp. How well this one hears was not measured; three others were often "
+                       "wrong in confident sentences: get_guide(\"listening\").")
 # Lyria 4 as observed on 2026-12-24 with google-genai 2.31.0: it needs API version v1beta, returns 48 kHz stereo 16-bit WAV (response_format)
 # in 16 to 19 s, and decides the length itself (38 to 89 s came back; length can only be asked for in the prompt). It sings unless the
 # prompt says not to, and its own description of a piece is not evidence of what the audio holds.
@@ -305,6 +311,16 @@ def _first_bars(data: np.ndarray, sr: int, loop_s: float) -> tuple[np.ndarray, f
 
 # --------------------------------------------------------------------------- 2. Multimodal Audio Critic
 
+def _critique_cost(usage, audio_seconds: float) -> tuple[float, bool]:
+    """US dollars for a critique, and whether that is Google's token count rather than an estimate from the length of the audio."""
+    into = getattr(usage, "prompt_token_count", None)
+    out = (getattr(usage, "candidates_token_count", None) or 0) + (getattr(usage, "thoughts_token_count", None) or 0)
+    counted = into is not None
+    if not counted:
+        into, out = audio_seconds * AUDIO_TOKENS_PER_SECOND, CRITIQUE_TOKENS_OUT
+    return round((into * GEMINI_PRO_RATES[0] + out * GEMINI_PRO_RATES[1]) / 1e6, 6), counted
+
+
 def critique_take_with_gemini(
     wav_path: str,
     grade_report: dict[str, Any] | None = None,
@@ -313,7 +329,8 @@ def critique_take_with_gemini(
     use_gemini: bool = True,
 ) -> dict[str, Any]:
     """Critique a recorded EP-133 take: a 4-band DSP report, plus `gemini-3.1-pro-preview` listening to the WAV when a
-    key is configured and `use_gemini` is set (the recording leaves the machine; a failed request raises). Without a key
+    key is configured and `use_gemini` is set (the recording leaves the machine; a failed request raises). The daily limit is
+    checked before the request and its cost recorded after it, also for an answer that cannot be used. Without a key
     the report comes back alone, with model DSP_CRITIC and a note that no model listened."""
     path = os.path.expanduser(wav_path)
     if not os.path.isfile(path):
@@ -337,21 +354,33 @@ def critique_take_with_gemini(
             "Critique the pocket/groove, chop transitions, and 4-band spectral balance (sub, low-mid mud, presence, air), "
             "and return concrete parameter adjustments for the next pass."
         )
-        resp = client.models.generate_content(
-            model=GEMINI_PRO_MODEL,
-            contents=[
-                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                prompt_text,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=GeminiAudioCritique,
-                temperature=0.3,
-            ),
-        )
+        seconds = len(audio) / sr
+        estimate, _ = _critique_cost(None, seconds)
+        C.check_spend_limit(estimate)
+        detail = {"take": os.path.basename(path), "seconds": round(seconds, 2)}
+        try:
+            resp = client.models.generate_content(
+                model=GEMINI_PRO_MODEL,
+                contents=[
+                    types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                    prompt_text,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=GeminiAudioCritique,
+                    temperature=0.3,
+                ),
+            )
+        except Exception as e:   # as in request_lyria: only a wait that timed out may be billed
+            C.record_spend("critique", GEMINI_PRO_MODEL, estimate if "timeout" in type(e).__name__.lower() else 0.0, {**detail, "failed": type(e).__name__})
+            raise
+        usd, counted = _critique_cost(getattr(resp, "usage_metadata", None), seconds)
+        C.record_spend("critique", GEMINI_PRO_MODEL, usd, {**detail, **({} if counted else {"estimated": True})})
         if not resp.text:
             raise RuntimeError(f"{GEMINI_PRO_MODEL} returned no text for the critique; nothing was substituted")
         critique = GeminiAudioCritique.model_validate_json(resp.text)
-        return {"model": GEMINI_PRO_MODEL, "dsp": dsp_summary, "critique": critique.model_dump()}
+        return {"model": GEMINI_PRO_MODEL, "dsp": dsp_summary, "critique": critique.model_dump(), "believe_it": CRITIQUE_BELIEVE_IT, "cost_usd": usd,
+                **({} if counted else {"cost_note": f"estimated, because Google gave no token counts: {AUDIO_TOKENS_PER_SECOND} tokens in per second of audio "
+                                                    f"and {CRITIQUE_TOKENS_OUT:,} out"})}
 
     return {"model": DSP_CRITIC, "note": no_model_note(use_gemini), "dsp": dsp_summary}

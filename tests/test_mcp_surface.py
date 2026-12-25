@@ -27,7 +27,7 @@ TOOLS = {
     # nothing but the bridge's own caches is written
     "reads": {"get_status", "get_guide", "human_steps", "list_sounds", "describe_sound", "describe_project", "list_checkpoints", "list_takes",
               "get_take", "measure_take", "library_status", "search_sounds", "find_similar_sounds", "vibe_distance", "list_labels",
-              "search_manual", "describe_library_sound", "critique_take", "job_status", "list_jobs"},
+              "search_manual", "describe_library_sound", "critique_take", "listen", "job_status", "list_jobs"},
     # it writes, and nothing that was there is gone afterwards; play_pattern and render_song put back what they change for the play
     "adds": {"upload_sounds", "backup_device", "import_sounds", "extract_sounds", "generate_sounds", "audition_sound", "play_notes", "play_pattern",
              "render_song", "record_audio", "cancel_job"},
@@ -37,7 +37,7 @@ TOOLS = {
     "replaces": {"write_project", "assign_pads", "write_pattern", "restore_checkpoint", "upload_sound", "load_sound", "chop_sample", "delete_sound", "forget_sound",
                  "rebuild_library", "sync_library"},
 }
-ASKS_GOOGLE = {"generate_sounds", "critique_take", "search_sounds", "find_similar_sounds", "vibe_distance"}     # can send text or audio there
+ASKS_GOOGLE = {"generate_sounds", "critique_take", "listen", "search_sounds", "find_similar_sounds", "vibe_distance"}     # can send text or audio there
 
 
 def _tools():
