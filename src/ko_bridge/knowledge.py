@@ -174,7 +174,7 @@ measured on 2026-12-25) is heard only when the pad's play_mode is "key" or "lega
 Drum grid: `grid` maps a pad to its hits, one string for a bar. The bar is divided into as many equal steps as the string has characters:
 16 are sixteenths, 8 eighths, 12 and 24 triplets, 32 thirty-seconds. X is an accent (velocity 120), x a hit (100), o soft (70), g a ghost
 (40), 1 to 9 a velocity of 14 times the digit, r two hits inside the step, t three, and . a rest; spaces and | are ignored. One string is
-used for every bar, a list gives bar after bar and repeats, and {"4": "..."} writes only bar 4. Grid and events go together in one pattern.
+used for every bar, a list gives bar after bar and repeats, and {"4": "..."} writes only bar 4; an empty string clears the pad's bar. Grid and events go together in one pattern.
 Feel: `swing` is the percent of each eighth at which its second sixteenth lands: 50 is straight, 58 four ticks late, 66.7 a triplet. It
 moves grid hits and events given by `step`, never events given by `tick`. `shift` moves every hit the spec writes for a pad by so many
 ticks, later or (negative) earlier; a hit stops at the pattern's first tick or four ticks before its end, and `held_at_edge` in the report counts those.
@@ -258,15 +258,17 @@ kick, sections that differ, and a check after each step. The style notes below a
 
 7. Over a loop, read it first. analyze_music(sound) gives its tempo and bars, its tuning in cents, its key, and for each bar the
    strongest notes and the bass note of each beat; with target_bpm it gives all of that as it will sound at your tempo. Then:
-   - One bass at a time. A loop that has a bass line keeps it, or loses it to a "highpass" lane on its group and gets yours. Yours
-     plays the loop's own bass notes, beat for beat, before anything cleverer.
+   - Start every bar of the bass on the root of the loop's chord (the bass note analyze_music gives for the bar's first beat, or the
+     root of its chord guess). A loop with a bass line of its own then has two: if the low end blurs, a "highpass" lane on the loop's
+     group leaves only yours.
    - Write melody from the bar's notes, and little of it. A phrase cut from the same recording fits by itself; a new melody on another
      instrument has to be right in every bar.
    - Tune to the loop: tuning_cents in the spec, or pitch the loop by whole semitones (as_it_will_sound lists the tempos that gives),
      or stretch it with time_mode "bpm".
-   This is from two beats on one loop (2026-12-25). In the first the added bass played other notes than the loop's bass in half the
-   beats, and a 24-note lead had notes a semitone from the loop's: the owner called it a tangled mess with a bizarre melody. In the
-   second the bass followed the loop's notes and two phrases replaced the lead: "substantially better".
+   This is from two beats on one loop (2026-12-25). In the first the added bass began no bar on the root of the loop's chord, and a
+   24-note lead had notes a semitone from the loop's: the owner called it a tangled mess with a bizarre melody. In the second the bass
+   began every bar on the root and two phrases replaced the lead: "substantially better". In both, the added bass and the loop's own
+   were on different notes in about half of the other beats, so that alone did not decide it.
 
 8. Chopping and bass. chop_sample cuts a loop across twelve pads; a loop that is already in a slot can be chopped with no upload, as
    pads of that slot with trim_start and trim_end. Cut on the attacks, not into equal parts: chop_sample(mode="transients",
@@ -287,8 +289,8 @@ kick, sections that differ, and a check after each step. The style notes below a
     group, the sidechain, the output compressor. Punch-in effects and loop mode take no MIDI: they are for the human's hands
     (human_steps). A stutter can be written as a roll.
 
-11. Check after each step, the cheap way. play_pattern(scene=n) plays one scene; render_song(positions=[...]) only the positions that
-    changed. `midi_note_ons` must equal `expected_events`: when it is lower the device ran out of voices (16 mono or 12 stereo, fewer with
+11. Check after each step, the cheap way. play_pattern(scene=n) plays one scene; render_song(positions=[2, 5]) scenes 2 and 5
+    only (scene numbers, not places in the song). `midi_note_ons` must equal `expected_events`: when it is lower the device ran out of voices (16 mono or 12 stereo, fewer with
     long or stretched sounds), so thin out what overlaps. A hit in a pattern's last three ticks is also missing on
     the last pass. play_pattern(scene=n, stems=True) plays each group alone and answers with their levels, their notes and the clashes
     between them: do it once the parts are in, before polishing. In the beat the owner preferred, drums were 2 dB above bass and loop,

@@ -316,8 +316,8 @@ def _two_basses(a: str, b: str, ra: dict[str, Any], rb: dict[str, Any], beats: i
         return None
     named = sorted(differ, key=lambda row: not _semitone_apart(row[1], row[2]))[:3]
     return len(differ), (f"Groups {a} and {b} both play bass notes, and on different notes in {len(differ)} of the {len(both)} beats where both sound "
-                         f"({'; '.join(f'beat {beat}: {na} against {nb}' for beat, na, nb in named)}): keep one bass. High-pass the loop's group, or write the "
-                         "bass on the loop's own notes.")
+                         f"({'; '.join(f'beat {beat}: {na} against {nb}' for beat, na, nb in named)}): two bass lines at once. If the low end blurs, high-pass the loop's group or "
+                         "follow its notes.")
 
 
 def _two_tunings(a: str, b: str, ra: dict[str, Any], rb: dict[str, Any]) -> tuple[int, str] | None:
@@ -334,9 +334,12 @@ def _neighbours(x: str, y: str, rx: dict[str, Any], ry: dict[str, Any]) -> tuple
     found = []
     for bar in rx["bars"]:
         theirs = others.get(bar["bar"], [])
-        notes = [n for n in bar["notes"] if n not in theirs and any(_semitone_apart(n, m) for m in theirs)]
+        # a semitone that one of the two groups has inside its own bar is harmony, a major seventh for one: only a pair of notes that
+        # neither group plays together counts
+        pairs = [(n, m) for n in bar["notes"] for m in theirs if n not in theirs and m not in bar["notes"] and _semitone_apart(n, m)]
+        notes = list(dict.fromkeys(n for n, _m in pairs))
         if notes:
-            found.append((bar["bar"], notes, [m for m in theirs if any(_semitone_apart(n, m) for n in notes)]))
+            found.append((bar["bar"], notes, list(dict.fromkeys(m for _n, m in pairs))))
     if not found or len(found) < len(rx["bars"]) / 2:
         return None
     bar, notes, theirs = found[0]

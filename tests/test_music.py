@@ -180,8 +180,8 @@ def _stem(bass=(), notes=(), cents=0, clear=0.8) -> dict:
 def test_two_basses_on_different_notes():
     ours, loops = _stem(["F2", "F2", "A2", "A2", "C2", "C2"]), _stem(["D2", "A1", "A1", "A#1", "C3", None])
     said, = M.clashes({"B": ours, "C": loops}, 6)
-    assert said == ("Groups B and C both play bass notes, and on different notes in 3 of the 4 beats where both sound (beat 4: A against A#; beat 1: F against D; beat 2: F against A): keep one bass. "
-                    "High-pass the loop's group, or write the bass on the loop's own notes.")
+    assert said == ("Groups B and C both play bass notes, and on different notes in 3 of the 4 beats where both sound (beat 4: A against A#; beat 1: F against D; beat 2: F against A): two bass lines at once. "
+                    "If the low end blurs, high-pass the loop's group or follow its notes.")
     assert M.clashes({"B": _stem(["E2", "A1", "D#2", "D#2"]), "C": _stem(["E1", "G#1", "D#1", None])}, 4) == [], "one beat is a passing note"
     assert M.clashes({"B": _stem(["E2"] * 9), "C": _stem(["E1"] * 7 + ["F1"] * 2)}, 9) == [], "under a quarter of the beats"
     assert M.clashes({"B": ours, "C": _stem(notes=["F"])}, 6) == [], "a group without a bass"
@@ -202,8 +202,11 @@ def test_notes_a_semitone_from_another_groups():
     assert said == ("Group D plays notes a semitone from group C's in 3 of 4 bars (bar 1: G# and B against A and C): they will sound wrong unless it is a passing note. "
                     "Use the notes analyze_music gives for the bar.")
     assert M.clashes({"C": _stem(notes=[loop] * 4), "D": _stem(notes=[lead, loop, loop, loop])}, 16) == [], "in one bar of four"
-    said, = M.clashes({"C": _stem(notes=[["G#", "A"]]), "D": _stem(notes=[["A"]])}, 4)
-    assert said.startswith("Group C plays notes a semitone from group D's in 1 of 1 bars (bar 1: G# against A)"), "D's A is in C as well"
+    assert M.clashes({"C": _stem(notes=[["G#", "A"]]), "D": _stem(notes=[["A"]])}, 4) == [], "C plays that semitone itself: it is harmony"
+    # measured on the device, 2026-12-25: a loop on Emaj7 (B, G#, E, D#) was called wrong against a bass on E
+    assert M.clashes({"B": _stem(notes=[["E", "B", "F#", "G#"]] * 2), "C": _stem(notes=[["G#", "B", "D#", "E"]] * 2)}, 8) == []
+    said, = M.clashes({"C": _stem(notes=[["G#", "C"]]), "D": _stem(notes=[["A"]])}, 4)
+    assert said.startswith("Group D plays notes a semitone from group C's in 1 of 1 bars (bar 1: A against G#)") or said.startswith("Group C plays notes a semitone from group D's")
 
 
 def test_groups_that_agree_or_are_not_clear_and_the_order_and_number_of_sentences():
@@ -331,7 +334,7 @@ def test_a_pad_with_cents_or_outside_the_spec_is_left_alone_also_with_a_tuning()
 # ----------------------------------------------------------------------------- the guides
 
 @pytest.mark.parametrize("topic, words", [
-    ("beats", "7. Over a loop, read it first. analyze_music(sound) gives its tempo and bars"), ("beats", "One bass at a time. A loop that has a bass line keeps it"),
+    ("beats", "7. Over a loop, read it first. analyze_music(sound) gives its tempo and bars"), ("beats", "Start every bar of the bass on the root of the loop's chord"),
     ("beats", "8. Chopping and bass. chop_sample cuts a loop across twelve pads"), ("beats", "check it against the bars analyze_music gave"),
     ("beats", "is also missing on the last pass. play_pattern(scene=n, stems=True) plays each group alone"), ("beats", "the lead 8 dB below the drums"),
     ("quickstart", "analyze_music reads tempo, tuning, key and notes by measurement, and play_pattern(stems=True) plays each group alone. The human's ears outrank"),

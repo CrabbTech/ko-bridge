@@ -23,7 +23,7 @@ from mcp import MCPError
 from mcp.server import CacheHint, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import Tool, ToolAnnotations
-from pydantic import BaseModel, Field as Param, model_validator
+from pydantic import BaseModel, BeforeValidator, Field as Param, model_validator
 
 from . import chopper as CH
 from . import config as C
@@ -148,6 +148,7 @@ OVERWRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_w
 
 Project = Annotated[int, Param(ge=1, le=9, description="project slot 1-9")]
 Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
+SoundRef = Annotated[str, BeforeValidator(lambda v: str(v) if isinstance(v, int) and not isinstance(v, bool) else v)]   # a slot number may come as a number
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
 PeakDbfs = Annotated[float | None, Param(le=0, description="peak-normalise to this dBFS; None keeps the level")]
@@ -1124,7 +1125,7 @@ def _temporary_scenes(ep: EP133, project: int, original: bytes, rows: list[dict[
 
 
 @mcp.tool(annotations=RW)
-def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm | None = None, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
+def render_song(project: Project, positions: Annotated[list[int] | None, Param(description="scene numbers to play, in this order, instead of the song")] = None, bpm: Bpm | None = None, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
     """Record a project's whole song from the Mac with nobody at the device: for each song position the scene cursor is moved to
     its scene (a checkpointed write, about 13 s), which plays under MIDI clock for the length of its longest pattern and is
     recorded, and the pieces are stitched into one WAV (plus one take per position with its timing grade). However this ends,
@@ -1141,6 +1142,10 @@ def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm |
             scenes = {s["scene"]: s for s in desc.get("scenes", [])}
             if not scenes:
                 raise RuntimeError(f"project {project} has no scenes to render")
+            unknown = [n for n in song if n not in scenes]
+            if positions and unknown:        # before anything plays: a wrong number at the end used to cost the scenes before it
+                raise ValueError(f"positions names scene {unknown[0]}, and project {project} has scenes {min(scenes)} to {max(scenes)}: positions takes scene numbers "
+                                 f"in the order to play them, not places in the song, which is {desc.get('song')}")
             active = ep.active_project().get("project")
             if active != project:
                 _stage(job, f"selecting project {project}")
@@ -1305,7 +1310,7 @@ READ_SECONDS, BARS_SHOWN = 120.0, 16
 
 
 @mcp.tool(annotations=RO)
-def analyze_music(sound: str, bpm: Bpm | None = None, bars: Bars | None = None, start_s: float | None = None, seconds: float | None = None,
+def analyze_music(sound: SoundRef, bpm: Bpm | None = None, bars: Bars | None = None, start_s: float | None = None, seconds: float | None = None,
                   semitones: float | None = None, target_bpm: Bpm | None = None) -> dict[str, Any]:
     """Read the music in a sound by measurement, free and offline: tempo and bars, tuning in cents, key, and for each bar its strongest notes, a chord guess and the bass note of each beat. `sound` is a library sound (slot number or id), a take id or a WAV path; give `bpm` or `bars` when you know them. `semitones` or `target_bpm` adds the reading as it will sound when the pad is pitched by that much. Use it before writing a bass or a melody over a loop: get_guide("beats")."""
     if semitones is not None and target_bpm is not None:
@@ -1469,7 +1474,7 @@ def list_labels() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=RO)
-def describe_library_sound(sound: str) -> dict[str, Any]:
+def describe_library_sound(sound: SoundRef) -> dict[str, Any]:
     """Everything the library measured about one sound (a slot number or a library id): length, attack, decay, sustain, brightness, pitch and confidence, low/high energy shares, device metadata, labels and tags."""
     rec = L.Library().get(sound)
     if rec is None:
@@ -1478,7 +1483,7 @@ def describe_library_sound(sound: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=SETS)
-def tag_sound(sound: str, add: list[str] | None = None, remove: list[str] | None = None) -> dict[str, Any]:
+def tag_sound(sound: SoundRef, add: list[str] | None = None, remove: list[str] | None = None) -> dict[str, Any]:
     """Add or remove free-form tags on a library sound (a slot number or id), e.g. "boop", "amen", "dark"; tags are searchable like labels."""
     return L.Library.row(L.Library().tag(sound, add, remove))
 
@@ -1512,13 +1517,13 @@ def extract_sounds(wav_path: str, mode: L.ExtractMode = "hits", max_sounds: Anno
 
 
 @mcp.tool(annotations=OVERWRITES)
-def forget_sound(sound: str, delete_file: bool = False) -> dict[str, Any]:
+def forget_sound(sound: SoundRef, delete_file: bool = False) -> dict[str, Any]:
     """Drop a library record that is not on the device (an import or an extracted sound) and, with delete_file, its WAV under library/wav, which cannot be undone. A sound on the device is removed with delete_sound instead."""
     return L.Library().forget(sound, delete_file=delete_file)
 
 
 @mcp.tool(annotations=OVERWRITES)
-def load_sound(sound: str, slot: Slot | None = None, samplerate: SampleRate = 46875, mono: bool = True, acknowledge_overwrite: str | None = None,
+def load_sound(sound: SoundRef, slot: Slot | None = None, samplerate: SampleRate = 46875, mono: bool = True, acknowledge_overwrite: str | None = None,
                start_s: Annotated[float | None, Param(ge=0, description="where the stretch to load starts")] = None,
                seconds: Annotated[float | None, Param(gt=0, description="how long the stretch is; left out, to the end")] = None,
                name: str | None = None, assign: Annotated[PadPlace | None, Param(description="put the sound on this pad as well")] = None,
@@ -1740,7 +1745,7 @@ def critique_take(
 
 
 @mcp.tool(annotations=RO_GOOGLE)
-def listen(sound: str, question: Annotated[str | None, Param(min_length=1, max_length=listening.MAX_QUESTION, description="left out, the model describes what it hears")] = None,
+def listen(sound: SoundRef, question: Annotated[str | None, Param(min_length=1, max_length=listening.MAX_QUESTION, description="left out, the model describes what it hears")] = None,
            start_s: Annotated[float | None, Param(ge=0, description="where the stretch to hear starts")] = None,
            seconds: Annotated[float | None, Param(ge=listening.MIN_SECONDS, le=listening.MAX_SECONDS, description="how long it is; left out, to the end, at most 30 s")] = None,
            model: Literal[listening.MODELS] | None = None, wait: bool | None = None) -> dict[str, Any]:

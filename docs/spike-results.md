@@ -525,3 +525,21 @@ notes in 7 of the 11 beats where both sound, and the lead a semitone from the ot
 reported the bass and the loop on different notes in 8 of 15 beats (F against E, G against G#, B against A#) and nothing about the lead.
 So the beat that was preferred is not clean by this measure either; whether a beat with one bass line sounds better still is the next
 thing to hear. A first version of the rule called a lead that dipped to D3 a second bass; a bass is now a note below C3.
+
+**A third beat, with these tools (2026-12-25, project 7).** A third fresh agent read the loop with `analyze_music` twenty seconds into its
+session, pitched it by 3 semitones less 27 cents for 89 BPM, and wrote the bass with `tuning_cents`. 91 tool calls, 31 minutes, a 140 s
+song of nine scenes in thirteen positions. It left no record in the library; the first two agents had left 47 and 127 clips there from
+guessing at notes. Its hook, recorded group by group: loop and bass 4 cents apart (15 in the second beat), the bass on the root of the
+loop's chord at the start of every bar (E, A#, D#, D#), bass and loop on different notes in 9 of the 13 beats where both sound. Above
+8 kHz the whole song is 11 dB stronger than the second beat. How it sounds had not been judged when this was written.
+
+What the run corrected in the tools:
+- The warning about notes a semitone apart called a loop on Emaj7 wrong against a bass on E, because of the chord's own D#. A semitone
+  that one group plays inside its own bar is harmony and no longer counts. With that, the warning is given for the first beat (its lead's
+  G# and B against A and C) and for neither of the two later ones.
+- Two bass lines on different notes are in all three beats, the preferred one included, in 7 of 11, 8 of 15 and 9 of 13 beats. The
+  sentence about it now states the fact and no longer tells the agent to keep one bass. What does separate the first beat from the
+  second: its bass began no bar on the root of the loop's chord (F, C, F, C under Dm, Am7, Dm, F), and the second's began every bar on it.
+- A slot number given as a number instead of text was refused six times; it is accepted now.
+- `render_song(positions=[3, 4, 10])` played two scenes and then failed on the third, because `positions` are scene numbers and the
+  agent meant places in the song. The numbers are checked before anything plays, and the message says what they are.
