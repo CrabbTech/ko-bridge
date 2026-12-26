@@ -120,12 +120,35 @@ def test_swing_moves_events_given_by_step_and_not_those_given_by_tick():
     assert _hits({"swing": 58, "events": events}) == [(24, "2", 100), (24, "3", 100), (28, "1", 100), (36, "4", 100), (48, "5", 100)]
 
 
-def test_a_shift_moves_a_pad_around_the_patterns_end():
-    grid = {"1": "x...............", "2": "...............x"}
-    assert _hits({"grid": grid, "shift": {"1": -2, "2": 30}, "events": [{"pad": "1", "step": 4}, {"pad": "3", "step": 4}]}) == [
-        (6, "2", 100), (94, "1", 100), (96, "3", 100), (382, "1", 100)]
+def test_a_shift_moves_every_hit_of_its_pad():
+    pattern = {"grid": {"1": ".x..............", "2": "..............x."}, "shift": {"1": -2, "2": 3}, "events": [{"pad": "1", "step": 4}, {"pad": "3", "step": 4}]}
+    assert _hits(pattern) == [(22, "1", 100), (94, "1", 100), (96, "3", 100), (339, "2", 100)]
+    assert "held_at_edge" not in _expand(pattern)[1][0]
     with pytest.raises(ValueError, match="shift of pad 2 is 96 ticks, and it goes from -95 to 95"):
         PJ.PatternSpec(group="A", shift={"2": 96})
+
+
+@pytest.mark.parametrize("tick, shift, lands, held", [(0, -3, 0, 1), (2, -3, 0, 1), (3, -3, 0, 0), (766, 5, 766, 1), (762, 5, 764, 1), (759, 5, 764, 0), (383, 5, 388, 0)])
+def test_a_shift_stops_at_the_first_tick_and_four_ticks_before_the_end(tick, shift, lands, held):
+    """Nothing is carried round, and nothing is moved into the last three ticks, which are lost on the last pass of a play."""
+    patterns, report = _expand({"bars": 2, "shift": {"1": shift}, "events": [{"pad": "1", "tick": tick}, {"pad": "2", "tick": tick}]})
+    assert [(ev.tick, ev.pad) for ev in patterns[0].events] == [(lands, "1"), (tick, "2")]
+    assert report[0].get("held_at_edge") == (held or None) and ("held_at_edge" in report[0]) == bool(held) and report[0]["shift"] == {"1": shift}
+
+
+def test_every_hit_that_was_stopped_is_counted():
+    pattern = {"bars": 2, "grid": {"1": "x..............."}, "shift": {"1": -1, "2": 95, "3": -4}, "events": [{"pad": "2", "step": 30}, {"pad": "2", "step": 31}, {"pad": "3", "step": 0}]}
+    patterns, report = _expand(pattern)
+    assert _hits(pattern) == [(0, "1", 100), (0, "3", 100), (383, "1", 100), (764, "2", 100)], "the two of pad 2 meet four ticks before the end"
+    assert report[0]["held_at_edge"] == 4 and report[0]["hits"] == 4 == len(patterns[0].events)
+
+
+def test_a_hit_may_be_held_for_sixteen_bars():
+    assert [PJ.NoteEvent(pad="1", step=0, duration=n).duration for n in (768, 16 * 384)] == [768, 16 * 384]
+    with pytest.raises(ValidationError, match="duration"):
+        PJ.NoteEvent(pad="1", step=0, duration=16 * 384 + 1)
+    tar, _account = _compiled({"patterns": [{"group": "A", "bars": 4, "events": [{"pad": "1", "step": 0, "duration": 768}, {"pad": "1", "step": 32, "duration": 6144}]}]}, EMPTY_PROJECT)
+    assert [ev["duration"] for ev in PJ.describe(tar)["patterns"]["A01"]["events"]] == [768, 6144]
 
 
 def test_an_event_beyond_the_end_is_refused_and_not_carried_round():
@@ -301,6 +324,10 @@ def test_the_guides_have_it():
     assert srv.get_guide("beats") == knowledge.BEATS and knowledge.BEATS.startswith("Making a beat move on the K.O. II.") and 'get_guide("beats")' in srv.INSTRUCTIONS
     assert "multiple of 4 ticks" not in srv.get_guide("quickstart") and 'get_guide("beats")' in srv.get_guide("quickstart")
     assert all(f"`{word}`" in srv.get_guide("project") for word in ("grid", "swing", "shift", "humanize", "roll", "copy_of"))
+    quick, project, beats = (" ".join(srv.get_guide(topic).split()) for topic in ("quickstart", "project", "beats"))
+    assert "`held_at_edge` in the report" in project and "around the pattern's end" not in project and "at most 16 bars" in project
+    assert "Leave the last three ticks of a pattern empty." in quick and "A hit in a pattern's last three ticks is also missing" in beats
+    assert "A hit on the first tick cannot go earlier" in beats and "with trim_start and trim_end. Cut on the attacks" in beats
 
 
 def test_every_bar_in_the_beats_guide_is_a_bar_of_sixteenths():

@@ -465,3 +465,18 @@ copy of it with another second bar. Read back from the device: the off sixteenth
 291, 483 and 675, the roll at 699, 723 and 747 after its first hit gave way to the louder snare on the same tick, and the copy held the
 first bar unchanged and the new second bar. Played at 90 BPM, all 47 and 44 notes sounded, and the first twelve note-ons the device sent
 back for each scene came 0.6 to 3.1 ms after the places the grid had given them.
+
+**A second beat with these features, and two more device facts from it (2026-12-25).** A second fresh agent, with the grid, the feel
+fields, `copy_of` and the beats guide, made a 120 s track at 88 BPM in project 6: seven scenes in a song of eleven positions, swing 60,
+the snare 2 ticks late, ghost notes, rolls, and variations made by copying a pattern and changing bars. 100 tool calls, one tool error (a
+wrong argument name), 28 minutes. It no longer reported the writing of patterns or missing guidance as a cost. What cost it most was
+again a reading of the loop's key, tempo and bass notes, then the lack of a solo or mute for one group. It found two things, both then
+measured on project 7:
+
+- **The last three ticks of a pattern are lost on the last pass of a play.** A one-bar pattern with hits on ticks 0, 96, 376, 380 and
+  383, played for one bar at 100 BPM, sent back four note-ons, and for two bars nine: tick 383 played when the pattern went round (2.397 s)
+  and not at the end. The Mac's last clock pulse of a play comes at tick 380. A negative `shift` had carried the hat of the first beat
+  round to exactly that tick. A shift now stops at the first tick and four ticks before the end.
+- **A note can be held longer than a bar.** The bridge refused durations over 384 ticks. A pad in key mode with a 12.6 s sample and
+  release 10, played at 100 BPM, sounded for 4.85 s with a duration of 768 ticks and for 2.45 s with 384. The limit is 16 bars now; two
+  bars are what was measured.

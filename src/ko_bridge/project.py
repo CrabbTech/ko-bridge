@@ -150,7 +150,7 @@ class NoteEvent(BaseModel):
     semitones: int | None = Field(default=None, ge=-60, le=60, description="offset from the pad's native pitch; alternative to note")
     concert: str | None = Field(default=None, description='note name the sound should sound at, e.g. "E3" (needs the sample pitch from the library)')
     velocity: int = Field(default=100, ge=1, le=127)
-    duration: int = Field(default=24, ge=1, le=BAR_TICKS, description="ticks; audible only in key/legato play modes")
+    duration: int = Field(default=24, ge=1, le=16 * BAR_TICKS, description="ticks, up to 16 bars; audible only in key/legato play modes")
     roll: int | None = Field(default=None, ge=2, le=32, description="this many hits, spread evenly over `span`")
     span: float = Field(default=1.0, gt=0, le=16, description="a roll's length in 16th steps")
     velocity_to: int | None = Field(default=None, ge=1, le=127, description="velocity of a roll's last hit; the hits ramp from `velocity`")

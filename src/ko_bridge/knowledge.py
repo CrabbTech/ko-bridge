@@ -50,6 +50,9 @@ Rules of thumb, measured on the device:
 - Timing is yours to write, to the tick. A tick is 1/96 of a beat: 6.9 ms at 90 BPM, 3.7 at 170. Hits play where they are written
   (measured 2026-12-25 at 90 and 170 BPM: a hat written 0 to 15 ticks after a kick came out that far after it, within 2.5 ms). A
   pattern takes `swing`, and `shift` for a pad that sits a few ticks late or early.
+- Leave the last three ticks of a pattern empty. A hit there plays while the pattern loops and is lost on the last pass of a play or a
+  render (measured 2026-12-25: tick 383 of a bar), because the Mac's last clock pulse comes four ticks before the end. midi_note_ons is
+  then one lower than expected_events.
 - A fader lane takes time to get there: a change is not complete after 60 ms and is complete after 200. Place it about half
   a step ahead of the hit it should shape, a whole step above 120 BPM. A filter wobble faster than eighth notes flattens out.
 - For a breakbeat or a loop use chop_sample: one sample slot, up to 12 pads that each play a part of it. Chop it and play the
@@ -164,16 +167,17 @@ project always has all 48 pad files: `left_in_place` names those the write did n
 Reading back: describe_project shows all of this, `patterns` and `pads` in its call give the full records.
 Position: step counts 16ths from the pattern's start (24 ticks each, fractions allowed); tick is the alternative (96 a beat, 384 a bar).
 Events and lane points lie before the pattern's end.
-A pattern holds at most 255 events and lane points together. An event's duration (ticks, at most 384) is heard only when the
-pad's play_mode is "key" or "legato"; give the pad a release below 255 then.
+A pattern holds at most 255 events and lane points together. An event's duration (ticks, at most 16 bars; two bars were
+measured on 2026-12-25) is heard only when the pad's play_mode is "key" or "legato"; give the pad a release below 255 then.
 Drum grid: `grid` maps a pad to its hits, one string for a bar. The bar is divided into as many equal steps as the string has characters:
 16 are sixteenths, 8 eighths, 12 and 24 triplets, 32 thirty-seconds. X is an accent (velocity 120), x a hit (100), o soft (70), g a ghost
 (40), 1 to 9 a velocity of 14 times the digit, r two hits inside the step, t three, and . a rest; spaces and | are ignored. One string is
 used for every bar, a list gives bar after bar and repeats, and {"4": "..."} writes only bar 4. Grid and events go together in one pattern.
 Feel: `swing` is the percent of each eighth at which its second sixteenth lands: 50 is straight, 58 four ticks late, 66.7 a triplet. It
 moves grid hits and events given by `step`, never events given by `tick`. `shift` moves every hit the spec writes for a pad by so many
-ticks, later or (negative) earlier, around the pattern's end. `humanize` varies the velocity of grid hits by up to that much, the same on
-every write. A roll is an event with `roll`: that many hits spread evenly over `span` steps, from `velocity` to `velocity_to`.
+ticks, later or (negative) earlier; a hit stops at the pattern's first tick or four ticks before its end, and `held_at_edge` in the report counts those.
+`humanize` varies the velocity of grid hits by up to that much, the same on every write. A roll is an event with `roll`:
+that many hits spread evenly over `span` steps, from `velocity` to `velocity_to`.
 Variations: `copy_of` starts from another pattern, by its number in the same group or by an id such as "A01"; the pattern's own number
 edits it in place. Its hits and lanes are kept, except that `grid` replaces a pad's hits in the bars it writes and `lanes` replaces a
 parameter's lane. `events` are added. `bars` defaults to its length, and a longer one repeats it. The copy does not know the feel of what it copies: give it the same `swing` and `shift` for the bars it writes. `changes.groove` says what each such
@@ -240,8 +244,8 @@ kick, sections that differ, and a check after each step. The style notes below a
 
 4. Lean the timing. `swing` moves the off sixteenths late: 50 is straight, 54-58 light, 62 heavy, 66.7 a triplet. It moves only hits on
    every second sixteenth, so a pattern swings through what it has there: a kick pickup, a ghost snare, sixteenth hats. `shift` moves one
-   pad: a snare 1 to 3 ticks late sits back, hats 1 or 2 ticks early push, and the kick stays on the grid. A few ticks are enough: at
-   90 BPM three ticks are 21 ms.
+   pad: a snare 1 to 3 ticks late sits back, hats 1 or 2 ticks early push, and the kick stays on the grid. A hit on the first
+   tick cannot go earlier and stays there. A few ticks are enough: at 90 BPM three ticks are 21 ms.
 
 5. Nothing at one velocity. Velocity is level here: 127 against 40 was 9 dB. Accent the hats on the beat and play the ones between
    softer, put ghost snares (g) around the backbeat, and give grid hits a `humanize` of 4 to 10.
@@ -254,9 +258,13 @@ kick, sections that differ, and a check after each step. The style notes below a
    the library measured for a single note is good evidence; for a chord or a loop there is no reliable key here: ask the human, or ask
    listen and treat the answer as a guess.
 
-8. A sample. chop_sample cuts a loop across twelve pads; play the slices in a new order instead of 1, 2, 3, 4. Tempo by pitch:
-   12 * log2(target BPM / source BPM) semitones, so a 76 BPM loop at 84 is +1.7. Chops on pads in "key" mode with event durations cut
-   each other off without needing the mute group.
+8. A sample. chop_sample cuts a loop across twelve pads; a loop that is already in a slot can be chopped with no upload, as pads of that
+   slot with trim_start and trim_end. Cut on the attacks, not into equal parts: chop_sample(mode="transients", upload=False) on the loop's WAV
+   shows where they are, in frames that fit the slot when `samplerate` is the slot's own rate and the speed is left alone. Play the slices
+   in a new order instead of 1, 2, 3, 4. Tempo by pitch: 12 * log2(target BPM / source BPM) semitones, so a 76 BPM loop at 84 is +1.7. Chops
+   on pads in "key" mode with event durations cut each other off without needing the mute group. To write a bass under a loop, find the
+   loop's own bass notes first: an agent did it on 2026-12-25 by playing the loop alone through a deep low-pass lane, recording it and
+   reading the pitches from the take.
 
 9. Sections. A song is scenes, and a scene names one pattern for each group. Make each section's pattern a variation with `copy_of`
    (repeat its `swing` and `shift` in the copy):
@@ -271,9 +279,9 @@ kick, sections that differ, and a check after each step. The style notes below a
 
 11. Check after each step, the cheap way. play_pattern(scene=n) plays one scene; render_song(positions=[...]) only the positions that
     changed. `midi_note_ons` must equal `expected_events`: when it is lower the device ran out of voices (16 mono or 12 stereo, fewer with
-    long or stretched sounds), so thin out what overlaps. Compare the band balance between sections with measure_take. The timing grade
-    reads soft attacks and hits that sound together as late or early: believe it for single drum hits only. listen gives a second opinion
-    that is often wrong about single hits. The human's ears decide: give them the WAV path and ask.
+    long or stretched sounds), so thin out what overlaps. A hit in a pattern's last three ticks is also missing on
+    the last pass. Compare the band balance between sections with measure_take. The timing grade reads soft attacks and hits that sound
+    together as late or early: believe it for single drum hits only. listen gives a second opinion that is often wrong about single hits. The human's ears decide: give them the WAV path and ask.
 
 How a beat goes flat: every hit at one velocity, every bar the same, hats as loud as the kick, bass and kick on top of each other with no
 ducking, sections that differ in nothing, too many sounds."""

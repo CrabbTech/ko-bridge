@@ -356,10 +356,21 @@ def _expanded(pat: PatternSpec, source: PatternSpec | None, roots: dict[tuple[st
         grid = [_plain(hit, velocity=max(1, min(127, hit.velocity + chance.randint(-pat.humanize, pat.humanize)))) for hit in ordered]
     events = [hit for ev in pat.events for hit in _event_hits(ev, pat.swing)]
 
+    held = 0
+
     def shifted(hit: NoteEvent) -> NoteEvent:
-        """A hit beyond the pattern's end stays there, to be refused, and is not carried round to the start."""
+        """A shift stops at the pattern's first tick and four ticks before its end, where the Mac's last clock pulse of a play comes: a hit
+        in the three ticks after that is lost when the pattern plays once (measured 2026-12-25), and so was a hit carried round from the
+        start. A hit written in those last ticks or beyond the end is left where it is."""
+        nonlocal held
         ticks = pat.shift.get(hit.pad, 0)
-        return _plain(hit, tick=(hit.tick + ticks) % length) if ticks and hit.tick < length else hit
+        last = length - CLOCK_TICKS
+        if not ticks or hit.tick >= length or (ticks > 0 and hit.tick >= last):
+            held += bool(ticks) and last <= hit.tick < length
+            return hit
+        tick = max(0, min(last, hit.tick + ticks))
+        held += tick != hit.tick + ticks
+        return _plain(hit, tick=tick)
 
     copied, lanes, replaced = [], list(pat.lanes), 0
     if source:
@@ -389,7 +400,7 @@ def _expanded(pat: PatternSpec, source: PatternSpec | None, roots: dict[tuple[st
     report = {"pattern": pat.id, "hits": len(kept), **({"from_grid": count["grid"]} if pat.grid else {}), **({"from_events": count["events"]} if pat.events else {}),
               **({"copied_from": source.id, "copied": count["copied"]} if source else {}), **({"replaced": replaced} if source and pat.grid else {}),
               **({"swing_ticks": _swung(STEP_TICKS, pat.swing) - STEP_TICKS} if pat.swing is not None else {}),
-              **({"shift": shift} if shift else {}), **({"humanize": pat.humanize} if pat.humanize and grid else {})}
+              **({"shift": shift} if shift else {}), **({"held_at_edge": held} if held else {}), **({"humanize": pat.humanize} if pat.humanize and grid else {})}
     return PatternSpec(group=pat.group, number=pat.number, bars=bars, events=[hit for _origin, hit in kept.values()], lanes=lanes), report
 
 
