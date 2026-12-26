@@ -122,7 +122,6 @@ class PadChange(PadSpec):
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-FLATS = {"DB": "C#", "EB": "D#", "GB": "F#", "AB": "G#", "BB": "A#"}
 
 
 def note_number(name: str) -> int:
@@ -130,10 +129,8 @@ def note_number(name: str) -> int:
     m = re.fullmatch(r"\s*([A-Ga-g])([#b]?)(-?\d+)\s*", str(name))
     if not m:
         raise ValueError(f"{name!r} is not a note name like E3 or Bb2")
-    letter = (m.group(1).upper() + ("#" if m.group(2) == "#" else "")).upper()
-    if m.group(2) == "b":
-        letter = FLATS[(m.group(1).upper() + "B")]
-    return NOTE_NAMES.index(letter) + 12 * (int(m.group(3)) + 1)
+    # by arithmetic, so that the names of flat keys work too: Cb4 is B3, Fb3 is E3, E#3 is F3, B#3 is C4
+    return NOTE_NAMES.index(m.group(1).upper()) + {"#": 1, "b": -1, "": 0}[m.group(2)] + 12 * (int(m.group(3)) + 1)
 
 
 GridBars = str | list[str] | dict[int, str]

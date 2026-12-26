@@ -225,7 +225,26 @@ BEATS = """Making a beat move on the K.O. II. get_guide("project") has the forma
 What separates a beat from a loop of hits: sounds that belong together, accents and ghosts, timing that leans, a bass that locks to the
 kick, sections that differ, and a check after each step. The style notes below are starting points from common practice, not measurements.
 
-1. Tempo and feel first. Boom bap 82-96 BPM, house 120-128, UK garage 130-136, trap 130-150 and dubstep 140 (both felt in half time),
+Direction before sounds. Three beats made with this guide had good sounds, tuning and timing, and the owner said of them that it was
+unclear what they were trying to achieve: "They need a strong direction from the beginning" (2026-12-26). So before the first search,
+write four lines and tell the human what they are:
+   style and mood   in words a listener would use, with the tempo and swing that style has. What the human asked for comes first; what
+                    they left open you decide, and say so.
+   the one idea     the two or four bars a listener would remember: a chord loop, a chop, a bass riff, a drum figure. One, not three.
+   the key          if one was asked for, or a player or singer will join: then concert pitch (tuning_cents 0), tonal sounds written
+                    with "concert" notes, and a loop only if analyze_music reads it within 10 cents of concert pitch or you bring it there.
+   what it is for   to stand alone, or to carry a voice or a player (then see "A beat to play over" below).
+Then hold everything to it:
+   - Write the idea first, alone, and loop it until it is right: its scene by itself should already be the track. Drums and bass are
+     there to carry it.
+   - Every sound has a part to play in the direction, and six to eight are enough. A sound, a fill or a section that does not serve it
+     is left out, however good it is alone.
+   - Every other section is the full scene with parts taken away, or with one part added (copy_of). No section brings new material.
+   - The idea is heard in the first bar of the track. An intro is the idea alone or filtered, not a build of other things.
+   - It repeats unchanged at least four times before anything varies, and a variation belongs in the last bar of a phrase.
+   - Before you hand over, read the four lines again and take out what crept in.
+
+1. Tempo and feel first. Lo-fi hip hop 70-88 BPM, boom bap 82-96, house 120-128, UK garage 130-136, trap 130-150 and dubstep 140 (both felt in half time),
    drum and bass 165-175. A tick is 1/96 of a beat: 7.4 ms at 84 BPM, 5.2 at 120, 3.7 at 170, and hits play where they are written
    (measured 2026-12-25, within 2.5 ms). So the feel is yours to write, and it is the first thing a listener notices.
 
@@ -238,6 +257,8 @@ kick, sections that differ, and a check after each step. The style notes below a
 3. Write the drums as a grid: one string per pad and bar, 16 characters for the sixteenths. X accent, x hit, o soft, g ghost, . rest,
    r two hits in the step, t three. One bar each, to start from and change (K kick, S snare or clap, H closed hat, O open hat):
    boom bap, swing 56-62   K "X......x..X..x.."  S "....X.......X..."  H "x.o.x.o.x.o.x.o."  ghost snare ".......g.g......"
+   lo-fi, swing 58-64      K "X.........x....."  S "....x.......x..."  H "o.g.o.g.o.g.o.g."  (soft kick, a rim or a dull snare 2 or 3
+                           ticks late, hats quiet, a crackle loop under it all, chords behind a "lowpass" lane)
    house, swing 54-57      K "X...X...X...X..."  S "....X.......X..."  H "xoxoxoxoxoxoxoxo"  O "..x...x...x...x."
    UK garage, swing 60-66  K "X.........x....."  S "....X.......X..."  H "..x...x..xx...x."
    trap, straight          K "X......x..x....."  S "........X......."  H "x.x.x.x.x.xrx.t."
@@ -277,6 +298,9 @@ kick, sections that differ, and a check after each step. The style notes below a
    by pitch is 12 * log2(target BPM / source BPM) semitones. Chops on pads in "key" mode with event durations cut each other off
    without the mute group. The bass is a pad in "key" mode with a release below 255, its notes events with "concert" and a duration;
    let the kick duck it with the sidechain (fx.sidechain_sources and sidechain_destinations).
+   Chords need no chord sample: several events at one step on one pad in "key" mode, each with its own "concert" note, sound together
+   (five notes of an electric piano were measured 2026-12-26, in tune within 4 cents). Give them a duration, keep the top note below C5,
+   and count the voices: a five-note chord that rings into the next one holds ten.
 
 9. Sections. A song is scenes, and a scene names one pattern for each group. Make each section's pattern a variation with `copy_of`
    (repeat its `swing` and `shift` in the copy):
@@ -295,9 +319,23 @@ kick, sections that differ, and a check after each step. The style notes below a
     the last pass. play_pattern(scene=n, stems=True) plays each group alone and answers with their levels, their notes and the clashes
     between them: do it once the parts are in, before polishing. In the beat the owner preferred, drums were 2 dB above bass and loop,
     and the lead 8 dB below the drums. Compare the band balance between sections with measure_take. The timing grade reads soft attacks and hits that sound
-    together as late or early: believe it for single drum hits only. listen gives a second opinion that is often wrong about single hits. The human's ears decide: give them the WAV path and ask.
+    together as late or early: believe it for single drum hits only. listen gives a second opinion that is often wrong about single hits; asked blind for style, mood and main idea it catches a beat that reads as another style, and no more: it called the idea of a beat clear that the owner called aimless. The human's ears decide: give them the WAV path and ask.
 
-How a beat goes flat: every hit at one velocity, every bar the same, hats as loud as the kick, bass and kick on top of each other with no
+A beat to play over. When the human will play or sing on it, the beat is the band and they are the lead:
+   - No lead and no melody of its own: no hook line, no chop that sings in the player's range. A guitar's notes lie between 80 Hz and
+     1.2 kHz and its bite at 2 to 4 kHz, a voice's between 100 Hz and 1 kHz: keep the chords soft, long and dark there (a "lowpass" lane
+     on their group, amplitude below the drums), and put nothing bright and busy against it.
+   - Plain, slow harmony: one chord for a bar or two, a four- or eight-bar progression that comes home to the key's own chord, the bass
+     on the roots. The player has to hear where the one is and which chord is coming.
+   - Concert pitch and the key that was asked for, checked: analyze_music on a take of the chords alone must read that key and a tuning
+     within 10 cents. Its names are in sharps: A flat minor reads G# minor.
+   - Room in time too: fewer hats, a rest on a late beat or an emptier fourth bar that the player can answer.
+   - Long, even sections and a long song: eight or sixteen bars a section, a breakdown without drums as a place to breathe, several
+     minutes in all. The device's song mode starts the song again at its end when its system setting "song loop" is on
+     (search_manual("song loop")).
+   - Hand over a chart with the take: tempo, key, the chord of every bar, the scale that fits, and which project holds it.
+
+How a beat goes flat: no direction (a bit of everything, nothing a listener would remember), every hit at one velocity, every bar the same, hats as loud as the kick, bass and kick on top of each other with no
 ducking, sections that differ in nothing, too many sounds."""
 
 HUMAN_STEPS = {

@@ -362,3 +362,21 @@ def test_a_group_that_is_off_is_named_once():
     lead = _stem([None] * 4, [["G", "D", "G#", "B"]] * 2, 0)
     said = M.clashes({"B": bass, "C": loop, "D": lead}, 4)
     assert len(said) == 1 and said[0].startswith("Group D plays notes a semitone from group")
+
+
+# ----------------------------------------------------------------------------- a direction, and a beat to play over
+
+@pytest.mark.parametrize("name, number", [("Ab3", 56), ("G#3", 56), ("Cb4", 59), ("B3", 59), ("Fb3", 52), ("E#3", 53), ("B#3", 60), ("C4", 60), ("Gb2", 42), ("c-1", 0)])
+def test_note_names_of_flat_keys(name, number):
+    """A flat minor has a C flat and an F flat: both were a KeyError until 2026-12-26."""
+    assert PJ.note_number(name) == number
+
+
+def test_the_beats_guide_starts_with_a_direction():
+    """The owner on three beats, 2026-12-26: unclear what they are trying to achieve, they need a strong direction from the beginning."""
+    guide = " ".join(srv.get_guide("beats").split())
+    assert guide.index("Direction before sounds.") < guide.index("1. Tempo and feel first.") < guide.index("A beat to play over.") < guide.index("How a beat goes flat: no direction")
+    for words in ("the one idea the two or four bars a listener would remember", "The idea is heard in the first bar of the track.", "No section brings new material.",
+                  "No lead and no melody of its own", "Its names are in sharps: A flat minor reads G# minor.", "Hand over a chart with the take",
+                  "several events at one step on one pad in \"key\" mode, each with its own \"concert\" note", 'lo-fi, swing 58-64 K "X.........x....."'):
+        assert words in guide, words
