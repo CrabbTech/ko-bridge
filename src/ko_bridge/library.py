@@ -136,13 +136,22 @@ def _f0(seg: np.ndarray, sr: int, fmin: float = 30.0, fmax: float = 2500.0) -> t
     if hi <= start + 1:
         return None, 0.0
     lag = start + int(np.argmax(ac[start:hi]))
+    # For a periodic tone the autocorrelation at every multiple of the period is as high as at the period, and a period that is not
+    # a whole number of samples is sampled off its top: an electric piano at 522 Hz (89.8 samples) read 0.981 at lag 90 and 0.986 at
+    # lag 358, and was filed two octaves low (2026-12-26). So the period is the shortest lag whose peak, taken between the samples,
+    # comes within 3 % of the highest.
+    def top(i: int) -> tuple[float, float]:
+        a, b, c = ac[i - 1], ac[i], ac[i + 1]
+        denom = a - 2 * b + c
+        shift = 0.5 * (a - c) / denom if denom != 0 else 0.0
+        return i + shift, b - 0.25 * (a - c) * shift
+    best = top(lag)[1]
+    for i in range(max(start, 2), int(lag * 0.6)):          # a shorter period is at most half as long; ripples beside the top are not one
+        if ac[i] >= ac[i - 1] and ac[i] > ac[i + 1] and top(i)[1] >= 0.97 * best:
+            lag = i
+            break
     conf = float(ac[lag] / (ac[0] + 1e-12))
-    # no octave correction: for a periodic tone the autocorrelation at twice the period is as high as at the period,
-    # so the highest peak (the shortest strong period) is the fundamental; TE's root-note metadata is kept beside it
-    a, b, c = ac[lag - 1], ac[lag], ac[lag + 1]
-    denom = a - 2 * b + c
-    if denom != 0:
-        lag = lag + 0.5 * (a - c) / denom
+    lag = top(lag)[0]
     if not np.isfinite(lag) or lag <= 0 or not np.isfinite(conf):
         return None, 0.0
     f0 = float(sr / lag)

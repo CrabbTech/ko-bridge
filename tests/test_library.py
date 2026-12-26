@@ -220,3 +220,21 @@ def test_load_and_delete_on_the_connected_device(tmp_path):
         assert L.Library().get(r["slot"]) is None
     finally:
         srv.forget_sound(rid, delete_file=True)
+
+
+# ----------------------------------------------------------------------------- the octave of a measured pitch
+
+def _tone(partials, sr=46875, seconds=1.0):
+    t = np.arange(int(sr * seconds)) / sr
+    return (sum(a * np.sin(2 * np.pi * hz * t) for hz, a in partials) * np.exp(-2 * t) * 0.5).astype(np.float32)
+
+
+@pytest.mark.parametrize("partials, midi", [
+    ([(522.0, 1.0), (1044.0, 0.26)], 72),                    # the factory "epiano 360": filed at C3 until 2026-12-26, two octaves low
+    ([(880.0, 1.0)], 81), ([(197.0, 1.0), (394.0, 0.3), (591.0, 0.2)], 55),
+    ([(65.4, 1.0)], 36), ([(110.0, 1.0), (220.0, 0.5), (330.0, 0.3)], 45),
+    ([(131.0, 0.5), (262.0, 1.0), (393.0, 0.3)], 48)])       # a second partial louder than the first is still its octave, not the note
+def test_a_pitch_is_filed_in_its_own_octave(partials, midi):
+    """A period that is not a whole number of samples is sampled off its top, and a multiple of it then scored higher."""
+    f = L.features(_tone(partials), 46875)
+    assert abs(f["midi_note"] - midi) < 0.3 and f["pitch_confidence"] > 0.9, f

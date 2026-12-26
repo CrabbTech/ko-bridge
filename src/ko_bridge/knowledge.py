@@ -300,7 +300,8 @@ Then hold everything to it:
    let the kick duck it with the sidechain (fx.sidechain_sources and sidechain_destinations).
    Chords need no chord sample: several events at one step on one pad in "key" mode, each with its own "concert" note, sound together
    (five notes of an electric piano were measured 2026-12-26, in tune within 4 cents). Give them a duration, keep the top note below C5,
-   and count the voices: a five-note chord that rings into the next one holds ten.
+   and count the voices: a five-note chord that rings into the next one holds ten. In a minor key put the key's own note lowest and
+   often: voicings that lean on the third and the seventh read as the relative major (a first try at A flat minor read B major).
 
 9. Sections. A song is scenes, and a scene names one pattern for each group. Make each section's pattern a variation with `copy_of`
    (repeat its `swing` and `shift` in the copy):

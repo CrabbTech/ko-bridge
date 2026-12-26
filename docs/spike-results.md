@@ -543,3 +543,34 @@ What the run corrected in the tools:
 - A slot number given as a number instead of text was refused six times; it is accepted now.
 - `render_song(positions=[3, 4, 10])` played two scenes and then failed on the third, because `positions` are scene numbers and the
   agent meant places in the song. The numbers are checked before anything plays, and the message says what they are.
+
+**A verdict on the third beat, and a jam to order (2026-12-26, project 5).** The owner on the third beat: "it's better! Its unclear what
+the beats are trying to achieve. They need a strong direction from the beginning." Asked for one, he gave it: a lo-fi hip hop jam in
+A flat minor with room to improvise guitar over. Before the run the beats guide got an opening part, "Direction before sounds" (four
+lines to write first: style and mood, the one idea, the key, what the beat is for; the idea alone first, heard in bar one, other sections
+made by taking parts away), a part "A beat to play over", and a lo-fi tempo range and grid. Checked on the instrument first: five
+`concert` notes at one step on one pad in key mode sound as a chord (the recording read G# B D# F#, 4 cents flat). C flat and F flat,
+which A flat minor needs, were refused as note names and are accepted now.
+
+A fresh agent with only the server and the owner's sentence made a 5 minute 28 song at 76 BPM: six scenes of eight bars in thirteen
+positions, one electric piano loop (Abm9, Emaj7, Dbm9, Ebm7, home in bar 8), no lead, bar 8 nearly empty. 97 tool calls, no errors,
+about 45 minutes. Read from the recording section by section: G# minor in all thirteen, 2 cents flat, the bass on the chart's roots.
+Between 250 Hz and 1.2 kHz the song has 5 dB less of its energy than the third beat, and 5 dB less between 1.2 and 2 kHz. A blind
+`listen` beforehand had called the third beat's idea "clear in the first four bars", which the owner did not find: a model's word on
+direction is worth little. How the jam sounds had not been judged when this was written.
+
+What the run corrected:
+- The library had the factory electric piano (slot 515) at C3. It sounds at C5: 522 Hz at full level, 131 Hz at -55 dB. The agent's
+  chords came out two octaves high, in the guitar's range, and tuning, note names and the clash report all looked right, since none
+  of them reads octaves; it noticed from the missing energy below 250 Hz. Cause: the period, 89.8 samples, is sampled off its top at
+  lag 90 (0.981) and nearer it at lag 358 (0.986), and the estimator took the highest sample. It now takes the shortest period whose
+  peak, read between the samples, is within 3 % of the highest. Of 711 library sounds 35 moved, all upward by one or two octaves
+  (or from one unpitched reading to another); the 19 confident ones were checked against their spectra, where the old pitch lay 17
+  to 83 dB under the strongest partial in all but one. Among them: "string_pluck_A3" from A2 to A3, "mute strato" and "high pan" onto
+  the device's own root notes. The index was corrected in place, with a copy beside it.
+- A first voicing of the chords read as B major, the relative major, and cost a render: the guide says to keep the key's own note
+  lowest and frequent.
+
+Not built, from the agent's log: a chord helper (names in, voicings out), the names of the notes that were not played when the voices
+ran out (only their number is given), an argument the server does not know is dropped without a word (`text` for `query`), fader
+values in Hz, a pitch wobble on the keys, a faster song render.
