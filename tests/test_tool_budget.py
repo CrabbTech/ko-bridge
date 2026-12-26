@@ -7,7 +7,8 @@ from mcp import Client
 
 from ko_bridge import server as srv
 
-TOTAL = 60_000              # characters of descriptions and schemas; 68,332 before the list was cut down, 56,000 until patterns got the drum grid, feel and copy_of
+TOTAL = 60_500              # characters of descriptions and schemas; 68,332 before the list was cut down, 56,000 until patterns got the drum grid, feel and copy_of,
+                            # 60,000 until analyze_music, the groups alone in play_pattern and tuning_cents, which are 1,827 together
 DESCRIPTION = 700           # characters of one tool's description
 # Characters of each tool when the budget was set, 54,029 in all. Only the messages use them: they need not follow every change.
 SIZES = {
@@ -20,7 +21,7 @@ SIZES = {
     "sync_library": 271, "list_takes": 265, "audition_sound": 243, "select_project": 239, "job_status": 190, "cancel_job": 184, "list_labels": 156,
     "list_jobs": 153,
 }
-COUNT = 47                  # one tool more or less is a decision: change this and SIZES when it has been made
+COUNT = 48                  # one tool more or less is a decision: change this and SIZES when it has been made
 
 
 def _tools() -> list:

@@ -44,7 +44,8 @@ projects share; a project puts slots on its pads (groups A-D, 12 pads each) and 
    render_song(n) records the whole song, scene by scene, into one WAV with nobody at the device. record_audio records
    what the human plays. Apart from the clock setting nobody has to arm or time anything at the device.
 8. Judge it. measure_take has the numbers, critique_take the spectral balance and, with a key, a model's opinion; listen asks a
-   model what it hears (get_guide("listening") says how far to believe it). The human's ears outrank them all: give them the WAV path of the take, or play it to them, and ask.
+   model what it hears (get_guide("listening") says how far to believe it). analyze_music reads tempo, tuning, key and notes by measurement, and
+   play_pattern(stems=True) plays each group alone. The human's ears outrank them all: give them the WAV path of the take, or play it to them, and ask.
 
 Rules of thumb, measured on the device:
 - Timing is yours to write, to the tick. A tick is 1/96 of a beat: 6.9 ms at 90 BPM, 3.7 at 170. Hits play where they are written
@@ -145,6 +146,7 @@ human_steps("power_cycle")."""
 PROJECT_FORMAT = """write_project spec (JSON; every part is optional, and what is left out stays as it is in the slot):
 {
  "bpm": 120,
+ "tuning_cents": 0,
  "pads": [ {"group": "C", "pad": ".", "slot": 600, "trim_start": 0, "trim_end": null, "release": 255, "play_mode": "oneshot",
             "root_note": null, "amplitude": 100, "pitch": 0, "cents": 0, "pan": 0, "attack": 0, "time_mode": "off", "choke": true} ],
  "patterns": [ {"group": "C", "number": 1, "bars": 4,
@@ -172,7 +174,7 @@ measured on 2026-12-25) is heard only when the pad's play_mode is "key" or "lega
 Drum grid: `grid` maps a pad to its hits, one string for a bar. The bar is divided into as many equal steps as the string has characters:
 16 are sixteenths, 8 eighths, 12 and 24 triplets, 32 thirty-seconds. X is an accent (velocity 120), x a hit (100), o soft (70), g a ghost
 (40), 1 to 9 a velocity of 14 times the digit, r two hits inside the step, t three, and . a rest; spaces and | are ignored. One string is
-used for every bar, a list gives bar after bar and repeats, and {"4": "..."} writes only bar 4. Grid and events go together in one pattern.
+used for every bar, a list gives bar after bar and repeats, and {"4": "..."} writes only bar 4; an empty string clears the pad's bar. Grid and events go together in one pattern.
 Feel: `swing` is the percent of each eighth at which its second sixteenth lands: 50 is straight, 58 four ticks late, 66.7 a triplet. It
 moves grid hits and events given by `step`, never events given by `tick`. `shift` moves every hit the spec writes for a pad by so many
 ticks, later or (negative) earlier; a hit stops at the pattern's first tick or four ticks before its end, and `held_at_edge` in the report counts those.
@@ -197,7 +199,8 @@ Audio longer than the device takes (20 s in stereo, 40 s in mono) is refused.
 Melody on any sound: give an event "semitones" (from the sample's own pitch), "concert" (the note it should sound at, such as
 "E3", worked out from the pitch the library measured; search_sounds shows each sound's pitch) or "note" (the raw byte; the
 pad's root is the sample's own pitch), one of them. For concert notes a pad in the same spec also gets the cents that bring its sample
-onto the nearest semitone, unless you give it cents; `changes.concert_tuning` says what was done. The same works for a chord sample: an Em7 at semitones -5 is Bm7.
+onto the nearest semitone, unless you give it cents; `changes.concert_tuning` says what was done. `tuning_cents` moves what concert notes
+aim at: give it the tuning analyze_music reads from a loop, and bass and lead sit in tune with the loop. The same works for a chord sample: an Em7 at semitones -5 is Bm7.
 Effects: one master effect; x and y are its two knobs; how much of it a group gets is the group's "fx" fader. "type" left out
 keeps the effect the slot has, "off" switches it off. The sidechain's routing stays as it is in the slot unless you give sources or
 destinations, which replace it whole, or "clear_sidechain": true; its length and shape can be given alone.
@@ -253,18 +256,27 @@ kick, sections that differ, and a check after each step. The style notes below a
 6. Fills and rolls. Change the last bar of every four or eight: {"4": "..."} in a grid writes only that bar. A snare roll into the next
    section is one event with `roll`, `span` and a rising `velocity_to`. Hat rolls are r and t in the grid.
 
-7. Bass. Notes as events with "concert" (the note it should sound at) and a duration, on a pad in "key" mode. Follow the kick's rhythm
-   and leave the snare alone. Let the kick duck the bass with the sidechain (fx.sidechain_sources and sidechain_destinations). The pitch
-   the library measured for a single note is good evidence; for a chord or a loop there is no reliable key here: ask the human, or ask
-   listen and treat the answer as a guess.
+7. Over a loop, read it first. analyze_music(sound) gives its tempo and bars, its tuning in cents, its key, and for each bar the
+   strongest notes and the bass note of each beat; with target_bpm it gives all of that as it will sound at your tempo. Then:
+   - Start every bar of the bass on the root of the loop's chord (the bass note analyze_music gives for the bar's first beat, or the
+     root of its chord guess). A loop with a bass line of its own then has two: if the low end blurs, a "highpass" lane on the loop's
+     group leaves only yours.
+   - Write melody from the bar's notes, and little of it. A phrase cut from the same recording fits by itself; a new melody on another
+     instrument has to be right in every bar.
+   - Tune to the loop: tuning_cents in the spec, or pitch the loop by whole semitones (as_it_will_sound lists the tempos that gives),
+     or stretch it with time_mode "bpm".
+   This is from two beats on one loop (2026-12-25). In the first the added bass began no bar on the root of the loop's chord, and a
+   24-note lead had notes a semitone from the loop's: the owner called it a tangled mess with a bizarre melody. In the second the bass
+   began every bar on the root and two phrases replaced the lead: "substantially better". In both, the added bass and the loop's own
+   were on different notes in about half of the other beats, so that alone did not decide it.
 
-8. A sample. chop_sample cuts a loop across twelve pads; a loop that is already in a slot can be chopped with no upload, as pads of that
-   slot with trim_start and trim_end. Cut on the attacks, not into equal parts: chop_sample(mode="transients", upload=False) on the loop's WAV
-   shows where they are, in frames that fit the slot when `samplerate` is the slot's own rate and the speed is left alone. Play the slices
-   in a new order instead of 1, 2, 3, 4. Tempo by pitch: 12 * log2(target BPM / source BPM) semitones, so a 76 BPM loop at 84 is +1.7. Chops
-   on pads in "key" mode with event durations cut each other off without needing the mute group. To write a bass under a loop, find the
-   loop's own bass notes first: an agent did it on 2026-12-25 by playing the loop alone through a deep low-pass lane, recording it and
-   reading the pitches from the take.
+8. Chopping and bass. chop_sample cuts a loop across twelve pads; a loop that is already in a slot can be chopped with no upload, as
+   pads of that slot with trim_start and trim_end. Cut on the attacks, not into equal parts: chop_sample(mode="transients",
+   upload=False) on the loop's WAV shows where they are, in frames that fit the slot when `samplerate` is the slot's own rate and the
+   speed is left alone. A new order of the slices changes the chords' order too: check it against the bars analyze_music gave. Tempo
+   by pitch is 12 * log2(target BPM / source BPM) semitones. Chops on pads in "key" mode with event durations cut each other off
+   without the mute group. The bass is a pad in "key" mode with a release below 255, its notes events with "concert" and a duration;
+   let the kick duck it with the sidechain (fx.sidechain_sources and sidechain_destinations).
 
 9. Sections. A song is scenes, and a scene names one pattern for each group. Make each section's pattern a variation with `copy_of`
    (repeat its `swing` and `shift` in the copy):
@@ -277,10 +289,12 @@ kick, sections that differ, and a check after each step. The style notes below a
     group, the sidechain, the output compressor. Punch-in effects and loop mode take no MIDI: they are for the human's hands
     (human_steps). A stutter can be written as a roll.
 
-11. Check after each step, the cheap way. play_pattern(scene=n) plays one scene; render_song(positions=[...]) only the positions that
-    changed. `midi_note_ons` must equal `expected_events`: when it is lower the device ran out of voices (16 mono or 12 stereo, fewer with
+11. Check after each step, the cheap way. play_pattern(scene=n) plays one scene; render_song(positions=[2, 5]) scenes 2 and 5
+    only (scene numbers, not places in the song). `midi_note_ons` must equal `expected_events`: when it is lower the device ran out of voices (16 mono or 12 stereo, fewer with
     long or stretched sounds), so thin out what overlaps. A hit in a pattern's last three ticks is also missing on
-    the last pass. Compare the band balance between sections with measure_take. The timing grade reads soft attacks and hits that sound
+    the last pass. play_pattern(scene=n, stems=True) plays each group alone and answers with their levels, their notes and the clashes
+    between them: do it once the parts are in, before polishing. In the beat the owner preferred, drums were 2 dB above bass and loop,
+    and the lead 8 dB below the drums. Compare the band balance between sections with measure_take. The timing grade reads soft attacks and hits that sound
     together as late or early: believe it for single drum hits only. listen gives a second opinion that is often wrong about single hits. The human's ears decide: give them the WAV path and ask.
 
 How a beat goes flat: every hit at one velocity, every bar the same, hats as loud as the kick, bass and kick on top of each other with no
@@ -385,7 +399,10 @@ on drums, cheaper and quicker than gemini-4-carbon, which was the best on bass (
 those two is within what 30 sounds can show.
 
 critique_take is the older and narrower tool: another model hears a whole take and answers with scores and suggested changes against
-a target vibe. How well that one hears was not measured. For an open question, use listen."""
+a target vibe. How well that one hears was not measured. For an open question, use listen.
+
+For notes, key, chords and tempo, ask analyze_music, not a model: on one loop two models named two different chord progressions and
+neither matched what was measured (2026-12-25)."""
 
 GUIDES = {"quickstart": QUICKSTART, "beats": BEATS, "device": DEVICE, "project": PROJECT_FORMAT, "library": LIBRARY, "sampling": sampling.GUIDE, "listening": LISTENING,
           "human": "Topics for human_steps: " + ", ".join(sorted(HUMAN_STEPS))}

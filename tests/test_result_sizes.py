@@ -127,7 +127,7 @@ def calls(tmp_path) -> dict[str, dict]:
     return {
         "get_status": {}, "get_guide": {}, "search_manual": {"query": "chop"}, "human_steps": {"topic": "midi_clock_in"}, "set_config": {"default_bpm": 240},
         "list_sounds": {}, "describe_sound": {"slot": 1}, "audition_sound": {"slot": 1}, "describe_project": {"project": 1}, "list_checkpoints": {},
-        "list_takes": {}, "get_take": {"take_id": "pattern-000"}, "measure_take": {"take_id": "pattern-000"}, "critique_take": {"take_id": "pattern-000", "use_gemini": False},
+        "list_takes": {}, "get_take": {"take_id": "pattern-000"}, "measure_take": {"take_id": "pattern-000"}, "analyze_music": {"sound": "pattern-000", "semitones": 1.5}, "critique_take": {"take_id": "pattern-000", "use_gemini": False},
         "listen": {"sound": "pattern-000", "question": "what plays?"},
         "library_status": {}, "search_sounds": {"query": "felt"}, "find_similar_sounds": {"like": "1"}, "vibe_distance": {"take_id": "pattern-000", "references": ["dusty", "1"]},
         "list_labels": {}, "describe_library_sound": {"sound": "1"}, "tag_sound": {"sound": "1", "add": ["dusty"]}, "list_jobs": {}, "job_status": {"job_id": "job-059"},

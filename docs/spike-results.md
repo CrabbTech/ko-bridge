@@ -480,3 +480,66 @@ measured on project 7:
 - **A note can be held longer than a bar.** The bridge refused durations over 384 ticks. A pad in key mode with a 12.6 s sample and
   release 10, played at 100 BPM, sounded for 4.85 s with a duration of 768 ticks and for 2.45 s with 384. The limit is 16 bars now; two
   bars are what was measured.
+
+## Addendum 2026-12-25: why one beat was a tangle and the next was not, measured group by group
+
+The owner heard both beats of the day. Of the first: "the sounds chosen are generally good", but "a spaghettified mess", "the rhythm and
+melody are bizarre and unpleasant". Of the second: "substantially better". Both use the same soul loop (slot 646) under new drums and a
+new bass. To find the difference, each project was copied into project 7, a scene was added for each group alone, and the hook was
+recorded four times. The notes below were read from those recordings by spectral peaks (tuning and pitch classes) and by autocorrelation
+below 260 Hz (the bass note of each beat). The method read an Em7 chord sample as E, G, B, D and five single-note factory sounds as the
+notes in their names, and synthetic chords at 0, +35 and -20 cents within 1 cent.
+
+**The loop.** 12.632 s: 4 bars at 76.0 BPM, starting on a beat. C minor, 33 cents sharp. Bars: C#maj7, G7, Cm, Cm. It has a bass line of
+its own.
+
+| | First beat (84 BPM, loop +1.62 semitones) | Second beat (88 BPM, loop +2.54 semitones) |
+| --- | --- | --- |
+| Loop as it sounds | D minor, 6 cents flat; bars in the hook Dm, Am7, Dm, F (slices reordered) | D# minor, 13 cents flat; bars E, A#7, D#m, D#m (the loop's own order) |
+| Loop's own bass, per beat | D A A A# C . . F, twice | E E E . G+ G+ G+ D# D# A# D# D# D# A# A# B (G+ is halfway between G and G#) |
+| Added bass, per beat | F F A A C C . E, then F F A A C C G G# | E+ E E E A# . G A# D# B D# E D# A A# B (E+ is halfway between E and F) |
+| Both basses on different notes | 9 of the 13 beats where both sound, two of them a semitone apart | the added bass starts every bar on the root of the loop's chord (E, A#, D#, D#), within half a semitone in the first |
+| Lead | 24 notes on an electric piano and a voice; in two of four bars its strongest notes were G, D, G#, B against the loop's A, F, D, C | 2 events: a sung phrase and a saxophone lick from the same recording, 8 dB under the drums |
+| Hits in the hook pattern | drums 143, bass 20, loop 11, lead 24 | drums 118, bass 21, loop 9, lead 2 |
+| Levels alone, RMS dBFS | drums -19.0, bass -20.9, loop -20.0, lead -21.8 | drums -18.9, bass -20.7, loop -20.2, lead -27.3 |
+
+So the first beat had two bass lines that disagreed and a lead written without knowing the loop's notes; the second had one bass line in
+effect, because the added one kept to the loop's chords, and no invented melody. Neither agent could read the loop: two listening models gave two
+different chord progressions for it, and neither matched what is measured here.
+
+**Time stretch keeps the key.** The loop on a pad with time_mode "bpm" and sample_bpm 76, in a project at 88 BPM, sounded for 10.95 s
+(12.632 * 76 / 88 = 10.91) and still read as C minor, 32 cents sharp; unstretched, 12.65 s and 33 cents. The agreement of the spectral
+peaks on one tuning fell from 0.81 to 0.21 under the stretch: the pitch is smeared. How that sounds was not judged.
+
+**Lyria does not keep the key it is asked for.** Read the same way, the groove asked for in E minor at 90 BPM (24 December) is in F
+minor at 90.0 BPM, and the example song asked for in A minor at 112 BPM reads as F# major or D# minor at 112.0 BPM. Tempo was kept both
+times, the key neither time. The older note that the bridge's rough key estimate "has been wrong on pieces with a clear key" compared it
+with the key that was asked for, not with the key that was played.
+
+**The tools built from this, on the instrument (2026-12-25, project 7, emptied afterwards).** `analyze_music` on slot 646 answered with
+the reading above in about 2,000 characters, and with a target of 88 BPM gave the loop as it sounds there: D# minor, 13 cents flat, bars
+Emaj7, A#7, D#m, D#m, which is what the recording of the second beat's loop group had shown. `play_pattern(scene=4, stems=True)` on copies
+of both beats played each group alone in turn, about three minutes for four groups of four bars, and each time left the project at
+exactly the bytes it had held, with its song and scene cursor. For the first beat it reported the bass and the loop on different bass
+notes in 7 of the 11 beats where both sound, and the lead a semitone from the others' notes in two of four bars. For the second it
+reported the bass and the loop on different notes in 8 of 15 beats (F against E, G against G#, B against A#) and nothing about the lead.
+So the beat that was preferred is not clean by this measure either; whether a beat with one bass line sounds better still is the next
+thing to hear. A first version of the rule called a lead that dipped to D3 a second bass; a bass is now a note below C3.
+
+**A third beat, with these tools (2026-12-25, project 7).** A third fresh agent read the loop with `analyze_music` twenty seconds into its
+session, pitched it by 3 semitones less 27 cents for 89 BPM, and wrote the bass with `tuning_cents`. 91 tool calls, 31 minutes, a 140 s
+song of nine scenes in thirteen positions. It left no record in the library; the first two agents had left 47 and 127 clips there from
+guessing at notes. Its hook, recorded group by group: loop and bass 4 cents apart (15 in the second beat), the bass on the root of the
+loop's chord at the start of every bar (E, A#, D#, D#), bass and loop on different notes in 9 of the 13 beats where both sound. Above
+8 kHz the whole song is 11 dB stronger than the second beat. How it sounds had not been judged when this was written.
+
+What the run corrected in the tools:
+- The warning about notes a semitone apart called a loop on Emaj7 wrong against a bass on E, because of the chord's own D#. A semitone
+  that one group plays inside its own bar is harmony and no longer counts. With that, the warning is given for the first beat (its lead's
+  G# and B against A and C) and for neither of the two later ones.
+- Two bass lines on different notes are in all three beats, the preferred one included, in 7 of 11, 8 of 15 and 9 of 13 beats. The
+  sentence about it now states the fact and no longer tells the agent to keep one bass. What does separate the first beat from the
+  second: its bass began no bar on the root of the loop's chord (F, C, F, C under Dm, Am7, Dm, F), and the second's began every bar on it.
+- A slot number given as a number instead of text was refused six times; it is accepted now.
+- `render_song(positions=[3, 4, 10])` played two scenes and then failed on the third, because `positions` are scene numbers and the
+  agent meant places in the song. The numbers are checked before anything plays, and the message says what they are.

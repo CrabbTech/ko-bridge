@@ -249,7 +249,7 @@ def test_a_song_the_device_does_not_follow_is_put_back(virtual_device, play):
     play.notes = 3
     with pytest.raises(ToolError, match="names scene 9"):
         srv.render_song(1, positions=[2, 9], wait=True)
-    assert _cursor_writes(virtual_device, original) == [3, 1, 2, 1] and virtual_device.projects[1] == original
+    assert _cursor_writes(virtual_device, original) == [3, 1] and virtual_device.projects[1] == original, "refused before scene 2 was played"
 
 
 def test_a_cancelled_render_keeps_what_was_finished(virtual_device, play):

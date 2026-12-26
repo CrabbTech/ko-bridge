@@ -23,16 +23,17 @@ from mcp import MCPError
 from mcp.server import CacheHint, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import Tool, ToolAnnotations
-from pydantic import BaseModel, Field as Param, model_validator
+from pydantic import BaseModel, BeforeValidator, Field as Param, model_validator
 
 from . import chopper as CH
 from . import config as C
 from . import embeddings as EMB
 from . import gemini_producer as GP
-from . import knowledge, listening, player
+from . import knowledge, listening, music, player
 from . import library as L
 from . import project as PJ
 from . import sampling as S
+from .analysis import rms_db
 from .audio import find_audio_input
 from . import ep133 as E
 from .ep133 import EP133, CheckpointKind, SampleRate
@@ -147,6 +148,7 @@ OVERWRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_w
 
 Project = Annotated[int, Param(ge=1, le=9, description="project slot 1-9")]
 Slot = Annotated[int, Param(ge=1, le=999, description="sample slot 1-999")]
+SoundRef = Annotated[str, BeforeValidator(lambda v: str(v) if isinstance(v, int) and not isinstance(v, bool) else v)]   # a slot number may come as a number
 Bpm = Annotated[float, Param(ge=40, le=399, description="BPM")]
 Bars = Annotated[int, Param(ge=1, le=99)]
 PeakDbfs = Annotated[float | None, Param(le=0, description="peak-normalise to this dBFS; None keeps the level")]
@@ -835,9 +837,12 @@ class _EffectKnobs:
 START_PLAYS = "cursor"
 
 
-@mcp.tool(annotations=RW, description=f"""Play a scene of the active project (`project` selects a slot first) under the Mac's MIDI clock and record it: `grade` says how far the onsets are from the grid. The device must be set to receive MIDI clock (human_steps("midi_clock_in")). `bpm` defaults to the bridge's, not the project's. Without `scene` the scene under the scene {START_PLAYS} plays and nothing is written; `scene` moves the cursor there and back (two checkpointed writes, about 40 s more). `controls` moves bend, vibrato, sustain or the effect (get_guide("device")); the effect's knobs are sent back afterwards unless keep_effect.""")
+@mcp.tool(annotations=RW, description=f"""Play a scene of the active project (`project` selects a slot first) under the Mac's MIDI clock and record it: `grade` says how far onsets are from the grid. The device must be set to receive MIDI clock (human_steps("midi_clock_in")). `bpm` defaults to the bridge's, not the project's. Without `scene` the scene under the scene {START_PLAYS} plays and nothing is written; `scene` moves the cursor there and back (two checkpointed writes, 40 s more). `controls`: get_guide("device"); the effect's knobs are sent back afterwards unless keep_effect. `solo` plays only some groups and `stems` each group alone in turn, with levels, notes and clashes between them (two writes more, and one more for each group).""")
 def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, project: Project | None = None, name: str | None = None,
-                 scene: int | None = None, controls: list[LiveControl] | None = None, keep_effect: bool = False, wait: bool | None = None) -> dict[str, Any]:
+                 scene: int | None = None, controls: list[LiveControl] | None = None, keep_effect: bool = False,
+                 solo: Annotated[list[Group] | None, Param(description="play only these groups of the scene")] = None,
+                 stems: Annotated[bool, Param(description="play each group that has hits alone, one after another, and compare them")] = False,
+                 wait: bool | None = None) -> dict[str, Any]:
     """Play a scene of the active project from the Mac, record and grade it (the description above is what an agent reads)."""
     cfg = _cfg()
     tempo = float(bpm or cfg.default_bpm)
@@ -845,16 +850,23 @@ def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, pr
     late = [c.step for c in moves if round(c.step * CLOCKS_PER_STEP) >= bars * 16 * CLOCKS_PER_STEP]
     if late:
         raise ValueError(f"a control at step {late[0]:g} is beyond the {bars} bars that are played ({bars * 16} steps)")
-    expected = bars * 240.0 / tempo + 6.0 + (4.0 + SETTLE_SECONDS if project else 0.0) + (40.0 if scene else 0.0)
+    selecting = 4.0 + SETTLE_SECONDS if project else 0.0
+    if solo or stems:
+        if solo and stems:
+            raise ValueError("solo plays the groups you name together and stems each group alone: give one of them")
+        if moves:
+            raise ValueError("controls cannot be combined with solo or stems: play the groups alone first, or the whole scene with the controls")
+        if stems and not record:
+            raise ValueError("stems compares recordings: leave record at true, or name the groups to hear with solo")
+        plays = 4 if stems else 1               # how many groups have hits is not known before the project is read
+        expected = selecting + plays * (bars * 240.0 / tempo + 2.0 + SETTLE_SECONDS) + (2 + plays) * WRITE_SECONDS
+        return _run_or_job("play_pattern", name or ("stems" if stems else "solo"), expected, wait,
+                           lambda job: _play_groups(job, project, scene, sorted(set(solo)) if solo else None, tempo, bars, record, name))
+    expected = bars * 240.0 / tempo + 6.0 + selecting + (40.0 if scene else 0.0)
 
     def work(job: Job | None) -> dict[str, Any]:
         with _device() as (ep, cfg2):
-            if project is not None:
-                _stage(job, f"selecting project {project}")
-                ep.select_project(project)
-                _stage(job, "settling after the project switch")
-                _pause(job, SETTLE_SECONDS)
-            active = ep.active_project()
+            active = _made_active(ep, project, job)
             knobs = _EffectKnobs(ep, active.get("project"), moves, keep_effect) if any(c.kind in FX_KNOBS for c in moves) else None
             if scene is None:
                 desc = ep.describe_project(active["project"]) if active.get("project") else {}
@@ -873,14 +885,115 @@ def play_pattern(bpm: Bpm | None = None, bars: Bars = 4, record: bool = True, pr
         elif desc.get("scenes"):
             out["graded_scene"] = graded
         if "recording" in res:
-            rec = res["recording"]
-            grade = player.grade(rec, res["start_sample"], [e["time_s"] for e in expected_events]) if expected_events else {}
-            take = _save_take(_take_id(name or "pattern"), rec, {"kind": "pattern", "bpm": tempo, "bars": bars, "start_sample": res["start_sample"],
-                                                               "expected": expected_events, "grade": grade, "midi_note_ons": res["midi_note_ons"]})
-            take.pop("grade", None)
-            out.update({"take": take, "grade": _brief_grade(grade)})
+            out.update(_keep_play(name or "pattern", res, expected_events, tempo, bars))
         return out
     return _run_or_job("play_pattern", name or "pattern", expected, wait, work)
+
+
+def _made_active(ep: EP133, project: int | None, job: Job | None) -> dict[str, Any]:
+    """The active project, after `project` has been made that one if it is given."""
+    if project is not None:
+        _stage(job, f"selecting project {project}")
+        ep.select_project(project)
+        _stage(job, "settling after the project switch")
+        _pause(job, SETTLE_SECONDS)
+    return ep.active_project()
+
+
+def _keep_play(name: str, res: dict[str, Any], expected_events: list[dict[str, Any]], tempo: float, bars: int, **more: Any) -> dict[str, Any]:
+    """Grade a recorded play and save it, with `more` in its record: the `take` and `grade` entries of a result."""
+    rec = res["recording"]
+    grade = player.grade(rec, res["start_sample"], [e["time_s"] for e in expected_events]) if expected_events else {}
+    take = _save_take(_take_id(name), rec, {"kind": "pattern", "bpm": tempo, "bars": bars, "start_sample": res["start_sample"],
+                                            "expected": expected_events, "grade": grade, "midi_note_ons": res["midi_note_ons"], **more})
+    return {"take": {k: v for k, v in take.items() if k != "grade" and k not in more}, "grade": _brief_grade(grade)}
+
+
+WRITE_SECONDS = 13.0        # a project write with its checks
+STEMS_BELIEVE = ("Each group was recorded alone, one after another, so effects that depend on other groups (the sidechain) are not in these takes. Levels are RMS over the "
+                 "whole take. Notes are measured, not heard: see analyze_music.")
+
+
+def _stem_music(res: dict[str, Any], tempo: float, bars: int) -> dict[str, Any] | None:
+    """What music.clashes compares, for the bars that were played; None for a recording without a clear pitch, drums first of all."""
+    rec, start = res["recording"], int(res["start_sample"] or 0)
+    try:
+        reading = music.read(rec.audio[start: start + round(bars * 240.0 / tempo * rec.samplerate)], rec.samplerate, bpm=tempo, first_beat_s=0.0)
+    except music.NothingToRead:
+        return None
+    return music.stem(reading) if reading["tuning_clear"] >= music.CLEAR else None
+
+
+def _play_groups(job: Job | None, project: int | None, scene: int | None, solo: list[str] | None, tempo: float, bars: int, record: bool, name: str | None) -> dict[str, Any]:
+    """Play the `solo` groups of a scene together, or without them each group that has hits alone, by way of scenes that are written for
+    it. The slot is back to the bytes it held before anything is measured, and however the plays end."""
+    with _device() as (ep, cfg):
+        active = _made_active(ep, project, job).get("project")
+        if not active:
+            raise RuntimeError("no project is active, so there is no scene to play groups of: pass `project`")
+        if not solo and _audio_index(cfg, True) is None:
+            raise RuntimeError("no EP-133 audio device, and stems compares recordings: the device must be connected over USB with OS 2.5 or later")
+        original, _meta, _seconds = ep.read_project(active)
+        desc = PJ.describe(original)
+        scene = scene or desc.get("scene_cursor") or 1
+        PJ.need_scene(original, scene)
+        row = next(s for s in desc["scenes"] if s["scene"] == scene)
+        with_hits = [g for g, n in row["patterns"].items() if desc["patterns"].get(f"{g}{n:02d}", {}).get("events")]
+        plays = [solo] if solo else [[g] for g in with_hits]
+        if not set(with_hits) & {g for groups in plays for g in groups}:
+            raise ValueError(f"nothing to play: scene {scene} has hits in {_groups(with_hits) or 'no group'}{f', not in {_groups(solo)}' if solo else ''}")
+        free = {g: next((n for n in range(99, 0, -1) if f"{g}{n:02d}" not in desc["patterns"]), None) for g in "ABCD"}
+        if None in free.values():
+            raise ValueError("a group is silenced with a pattern number it does not use, and one group has all 99: free one, or play the scene whole")
+        rows = [{**row, "patterns": {g: n if g in groups and n else free[g] for g, n in row["patterns"].items()}} for groups in plays]
+        done = []
+        with _temporary_scenes(ep, active, original, rows, f"{'solo' if solo else 'stems'}-{scene}", job) as (move_to, saved):
+            for index, (groups, alone) in enumerate(zip(plays, rows)):
+                try:
+                    move_to(index)
+                    out, res, expected = _clocked_play(ep, cfg, {**desc, "scenes": [alone], "scene_cursor": scene}, tempo, bars, record, job)
+                except Cancelled:
+                    if not done:
+                        raise
+                    break
+                if not solo and res.get("cancelled"):               # a part of a play says nothing about its level
+                    if not done:
+                        raise Cancelled()
+                    break
+                if not solo and not done and not res["midi_note_ons"] and rms_db(res["recording"].audio) < music.SILENT_DBFS:
+                    raise ClockNotReceived("the device sent no notes and no sound under the Mac's clock: set MIDI clock to receive once (human_steps(\"midi_clock_in\")) and play again")
+                done.append((groups, out, res, expected))
+    kept = {"restored": True, "checkpoint": str(saved)}
+    _stage(job, "measuring")
+    if solo:
+        _groups_played, out, res, expected = done[0]
+        out.update({"project": active, "scene": scene, "solo": solo})
+        if "recording" in res:
+            heard = _stem_music(res, tempo, bars)
+            out.update(_keep_play(name or "solo", res, expected, tempo, bars, solo=solo) | ({"music": heard} if heard else {}))
+        return {**out, **kept}
+    return {"project": active, "scene": scene, "bpm": tempo, "bars": bars, **kept, **_compared([(g[0], *rest) for g, *rest in done], tempo, bars, name or "stem"),
+            **({"cancelled": True, "not_played": [g for g, in plays[len(done):]]} if len(done) < len(plays) else {}), "believe_it": STEMS_BELIEVE}
+
+
+def _groups(names: Sequence[str]) -> str:
+    return f"group{'s' if len(names) > 1 else ''} {', '.join(names)}" if names else ""
+
+
+def _compared(played: list[tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]]], tempo: float, bars: int, name: str) -> dict[str, Any]:
+    """Save the plays of single groups as takes and set them beside each other: what each is, and what does not go together."""
+    levels = {group: rms_db(res["recording"].audio) for group, _out, res, _expected in played}
+    groups, missing, once = {}, {}, {}
+    for group, out, res, expected in played:
+        take = _keep_play(f"{name}-{group}", res, expected, tempo, bars, solo=[group])["take"]
+        heard = _stem_music(res, tempo, bars)
+        said = _joined(out.get("warning"), take.get("warning"))
+        groups[group] = {"take_id": take["take_id"], "hits": len(expected), "rms_dbfs": round(levels[group], 1), "peak_dbfs": take["peak_dbfs"],
+                         "level": round(levels[group] - max(levels.values()), 1), **({"music": heard} if heard else {}), **said}
+        if out["midi_note_ons"] < len(expected):
+            missing[group] = {k: out[k] for k in ("midi_note_ons", "expected_events")}
+        once.update({k: out[k] for k in ("time_signature", "config_changed") if k in out})
+    return {"groups": groups, **({"missing": missing} if missing else {}), "clashes": music.clashes({g: row["music"] for g, row in groups.items() if "music" in row}, bars * 4), **once}
 
 
 def _clocked_play(ep: EP133, cfg: C.Config, desc: dict[str, Any], tempo: float, bars: int, record: bool, job: Job | None,
@@ -967,8 +1080,52 @@ def _moving_cursor(ep: EP133, project: int, job: Job | None):
                 raise RuntimeError(first + trouble) from (failure or e)
 
 
+@contextlib.contextmanager
+def _temporary_scenes(ep: EP133, project: int, original: bytes, rows: list[dict[str, Any]], label: str, job: Job | None):
+    """For playing scenes that a project does not have: writes `rows` (as describe() has scenes) behind the project's own scenes and gives
+    a function that moves the scene cursor to one of them by its index, and the path of the checkpoint. However the block ends, the slot is
+    put back to exactly the archive `original`, which the checkpoint holds."""
+    scenes, _song = PJ.scenes_from_base(original)
+    first = len(scenes) + 1
+    if len(scenes) + len(rows) > 99:
+        raise ValueError(f"project {project} has {len(scenes)} scenes and playing groups alone needs {len(rows)} more, over the limit of 99: remove some, or play a scene whole")
+    added = [PJ.SceneSpec(patterns=row["patterns"], time_signature=[v or 4 for v in row["time_signature"]]) for row in rows]
+    tar, _doc, _changes = PJ.compile_spec(ProjectSpec(scenes=[*scenes, *added]), original, {})
+    check(_cancel(job))
+    saved = ep.checkpoint_of(project, original, label, "play")
+    slot = original
+
+    def put(archive: bytes, stage: str) -> None:
+        nonlocal slot
+        check(_cancel(job))
+        _stage(job, stage)
+        ep.write_project(project, archive, label, base=slot, kind="play", checkpoint=saved)
+        slot = archive
+
+    failure: BaseException | None = None
+    try:
+        put(tar, f"writing {len(rows)} scene{'s' if len(rows) > 1 else ''} for the groups alone")
+        yield lambda index: put(PJ.with_cursor(slot, first + index), f"moving the scene cursor to play {index + 1} of {len(rows)}"), saved
+    except BaseException as e:
+        failure = e
+        raise
+    finally:
+        _stage(job, f"putting project {project} back")
+        try:
+            current, _meta, _seconds = ep.read_project(project)
+            if current != original:
+                # what somebody changed in the slot during the play goes too, so it gets a checkpoint of its own
+                ep.write_project(project, original, f"{label}-back", base=current, kind="play", checkpoint=saved if PJ.same_files(current, slot) else None, exact=True)
+        except Exception as e:
+            trouble = (f"project {project} holds again what it held before the play, but the device may be on another project: {e}" if isinstance(e, E.NotReloaded) else
+                       f"project {project} may still have the scenes that were written for the play, because putting it back failed ({type(e).__name__}: {e}). The archive "
+                       f"from before the play is the checkpoint {saved}: restore_checkpoint({project}, checkpoint=<that path>) puts it back")
+            said = f"{type(failure).__name__}: {failure}".removesuffix(": ") + ". Besides, " if failure else ""
+            raise RuntimeError(said + trouble) from (failure or e)
+
+
 @mcp.tool(annotations=RW)
-def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm | None = None, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
+def render_song(project: Project, positions: Annotated[list[int] | None, Param(description="scene numbers to play, in this order, instead of the song")] = None, bpm: Bpm | None = None, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
     """Record a project's whole song from the Mac with nobody at the device: for each song position the scene cursor is moved to
     its scene (a checkpointed write, about 13 s), which plays under MIDI clock for the length of its longest pattern and is
     recorded, and the pieces are stitched into one WAV (plus one take per position with its timing grade). However this ends,
@@ -985,6 +1142,10 @@ def render_song(project: Project, positions: list[int] | None = None, bpm: Bpm |
             scenes = {s["scene"]: s for s in desc.get("scenes", [])}
             if not scenes:
                 raise RuntimeError(f"project {project} has no scenes to render")
+            unknown = [n for n in song if n not in scenes]
+            if positions and unknown:        # before anything plays: a wrong number at the end used to cost the scenes before it
+                raise ValueError(f"positions names scene {unknown[0]}, and project {project} has scenes {min(scenes)} to {max(scenes)}: positions takes scene numbers "
+                                 f"in the order to play them, not places in the song, which is {desc.get('song')}")
             active = ep.active_project().get("project")
             if active != project:
                 _stage(job, f"selecting project {project}")
@@ -1145,6 +1306,60 @@ def measure_take(take_id: str, expected_times_s: list[float] | None = None, bpm:
     return out
 
 
+READ_SECONDS, BARS_SHOWN = 120.0, 16
+
+
+@mcp.tool(annotations=RO)
+def analyze_music(sound: SoundRef, bpm: Bpm | None = None, bars: Bars | None = None, start_s: float | None = None, seconds: float | None = None,
+                  semitones: float | None = None, target_bpm: Bpm | None = None) -> dict[str, Any]:
+    """Read the music in a sound by measurement, free and offline: tempo and bars, tuning in cents, key, and for each bar its strongest notes, a chord guess and the bass note of each beat. `sound` is a library sound (slot number or id), a take id or a WAV path; give `bpm` or `bars` when you know them. `semitones` or `target_bpm` adds the reading as it will sound when the pad is pitched by that much. Use it before writing a bass or a melody over a loop: get_guide("beats")."""
+    if semitones is not None and target_bpm is not None:
+        raise ValueError("semitones and target_bpm both say how far the pad is pitched: give one of them")
+    if start_s is not None and start_s < 0 or seconds is not None and seconds <= 0:
+        raise ValueError("start_s must be 0 or more and seconds more than 0")
+    ref = listening._source(sound, L.Library())
+    x, sr = EMB.read_audio(ref["path"], ref.get("samplerate"), ref.get("channels"))
+    if ref["kind"] == "take":
+        x = x[int(ref["info"].get("start_sample") or 0):]
+        if seconds is None and ref["info"].get("kind") == "pattern" and ref["info"].get("bars") and ref["info"].get("bpm"):
+            x = x[: round(ref["info"]["bars"] * 240.0 / ref["info"]["bpm"] * sr)]          # what rings on after the last bar is no part of it
+    x = x[round((start_s or 0.0) * sr):]
+    if seconds is not None:
+        x = x[: round(seconds * sr)]
+    asked, x = len(x) / sr, x[: int(READ_SECONDS * sr)]
+    reading = music.read(x, sr, bpm=bpm, bars=bars)
+    label = ref["label"]
+    if ref["id"].startswith("slot-"):
+        label = f"{int(ref['id'][5:])}{label.removeprefix(ref['id'])}"
+    out = {"sound": label, **({"cut": f"only the first {READ_SECONDS:g} s of {asked:.0f} were read: start_s and seconds choose another stretch"} if asked > READ_SECONDS else {}),
+           **_first_bars(reading)}
+    if semitones is not None or target_bpm is not None:
+        out["as_it_will_sound"] = _pitched(reading, semitones if semitones is not None else 12 * math.log2(target_bpm / reading["tempo"]["bpm"]))
+    out["believe_it"] = out.pop("believe_it")
+    return out
+
+
+def _first_bars(reading: dict[str, Any]) -> dict[str, Any]:
+    rows = reading["bars"]
+    return {**reading, "bars": rows[:BARS_SHOWN], **({"more_bars": len(rows) - BARS_SHOWN} if len(rows) > BARS_SHOWN else {})}
+
+
+def _pitched(reading: dict[str, Any], semitones: float) -> dict[str, Any]:
+    """The `as_it_will_sound` entry of analyze_music: the reading at that pitch, and the ways to get concert notes in tune with it."""
+    def brief(steps: float) -> dict[str, Any]:
+        there = music.transposed(reading, steps)
+        return {"semitones": round(steps, 2), "bpm": there["tempo"]["bpm"], **{k: there[k] for k in ("key", "tuning_cents") if k in there}}
+    out = {**brief(semitones), "bars": _first_bars(music.transposed(reading, semitones))["bars"]}
+    if round(semitones, 2) % 1:
+        out["whole_semitones"] = [brief(steps) for steps in (math.floor(semitones), math.floor(semitones) + 1)]
+    if out["tuning_cents"]:
+        out["tune_to"] = f"tuning_cents {out['tuning_cents']} in the project spec puts concert notes in tune with it"
+    own, bpm = reading["tuning_cents"], reading["tempo"]["bpm"]
+    kept = ", ".join(filter(None, [reading.get("key"), f"{abs(own)} cents {'sharp' if own > 0 else 'flat'}" if own else None]))
+    return {**out, "or_stretch": f"time_mode \"bpm\" with sample_bpm {bpm} plays it at the project's tempo in its own key{f' ({kept})' if kept else ''}; measured 2026-12-25, the "
+                                 "stretched loop read less clearly in pitch"}
+
+
 # ------------------------------------------------------------------ the sample library
 
 Bank = Literal["kick", "snare", "hat", "perc", "bass", "melodic", "user"]
@@ -1259,7 +1474,7 @@ def list_labels() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=RO)
-def describe_library_sound(sound: str) -> dict[str, Any]:
+def describe_library_sound(sound: SoundRef) -> dict[str, Any]:
     """Everything the library measured about one sound (a slot number or a library id): length, attack, decay, sustain, brightness, pitch and confidence, low/high energy shares, device metadata, labels and tags."""
     rec = L.Library().get(sound)
     if rec is None:
@@ -1268,7 +1483,7 @@ def describe_library_sound(sound: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=SETS)
-def tag_sound(sound: str, add: list[str] | None = None, remove: list[str] | None = None) -> dict[str, Any]:
+def tag_sound(sound: SoundRef, add: list[str] | None = None, remove: list[str] | None = None) -> dict[str, Any]:
     """Add or remove free-form tags on a library sound (a slot number or id), e.g. "boop", "amen", "dark"; tags are searchable like labels."""
     return L.Library.row(L.Library().tag(sound, add, remove))
 
@@ -1302,13 +1517,13 @@ def extract_sounds(wav_path: str, mode: L.ExtractMode = "hits", max_sounds: Anno
 
 
 @mcp.tool(annotations=OVERWRITES)
-def forget_sound(sound: str, delete_file: bool = False) -> dict[str, Any]:
+def forget_sound(sound: SoundRef, delete_file: bool = False) -> dict[str, Any]:
     """Drop a library record that is not on the device (an import or an extracted sound) and, with delete_file, its WAV under library/wav, which cannot be undone. A sound on the device is removed with delete_sound instead."""
     return L.Library().forget(sound, delete_file=delete_file)
 
 
 @mcp.tool(annotations=OVERWRITES)
-def load_sound(sound: str, slot: Slot | None = None, samplerate: SampleRate = 46875, mono: bool = True, acknowledge_overwrite: str | None = None,
+def load_sound(sound: SoundRef, slot: Slot | None = None, samplerate: SampleRate = 46875, mono: bool = True, acknowledge_overwrite: str | None = None,
                start_s: Annotated[float | None, Param(ge=0, description="where the stretch to load starts")] = None,
                seconds: Annotated[float | None, Param(gt=0, description="how long the stretch is; left out, to the end")] = None,
                name: str | None = None, assign: Annotated[PadPlace | None, Param(description="put the sound on this pad as well")] = None,
@@ -1530,7 +1745,7 @@ def critique_take(
 
 
 @mcp.tool(annotations=RO_GOOGLE)
-def listen(sound: str, question: Annotated[str | None, Param(min_length=1, max_length=listening.MAX_QUESTION, description="left out, the model describes what it hears")] = None,
+def listen(sound: SoundRef, question: Annotated[str | None, Param(min_length=1, max_length=listening.MAX_QUESTION, description="left out, the model describes what it hears")] = None,
            start_s: Annotated[float | None, Param(ge=0, description="where the stretch to hear starts")] = None,
            seconds: Annotated[float | None, Param(ge=listening.MIN_SECONDS, le=listening.MAX_SECONDS, description="how long it is; left out, to the end, at most 30 s")] = None,
            model: Literal[listening.MODELS] | None = None, wait: bool | None = None) -> dict[str, Any]:
