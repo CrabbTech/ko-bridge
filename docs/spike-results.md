@@ -431,3 +431,52 @@ are too close to many existing recordings to pass it. Google does not say what `
 
 Not measured: whether another genre or an unusual kit changes the result for drums; the second way to use a reference clip; edits by
 timestamp or section name, extending and prepending; a clip sent inside the request instead of through the Files API.
+
+## Addendum 2026-12-25: hits land to the tick, and a beat made with the tools alone
+
+**The rule "every event on a multiple of 4 ticks" was an assumption, and it is wrong.** It was written in October as a likely cause of
+timing that sounded strange (see the addendum on reading the library), on the reasoning that the Mac's clock ticks once every 4 ticks and
+the device has to guess anything between. It was never measured. Two measurements on project 7, which was empty and is empty again:
+
+1. One pad, 84 BPM, 16 hits a beat apart, written 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 13, 14, 17, 22 and 23 ticks after the beat. Every
+   hit matched; the offsets from the written times were 3.2 to 6.2 ms, standard deviation 0.8 ms. A tick at 84 BPM is 7.4 ms.
+2. Two pads, a kick on each beat and a closed hat written 0 to 15 ticks after it, at 170 and at 90 BPM. The kick was found below 150 Hz and
+   the hat above 6 kHz. The hat came after the kick by the written number of ticks: the difference from the expected gap was 0.7 ms on
+   average with a standard deviation of 0.9 ms at 170 BPM (a tick is 3.7 ms; from -0.8 to +2.3 ms), and -0.1 with 1.5 at 90 BPM (a tick is
+   6.9 ms; from -2.5 to +2.5 ms). Each single hit sounded 5.8 to 9.9 ms after its written time.
+
+So a hit plays where it is written, to the tick, with about 2 ms of scatter. Swing and a pad placed a few ticks late or early are real,
+and the grid of 4 ticks only made every groove coarser. The bridge's own timing grade read the second test as up to 50 ms early, because
+it matches onsets one after another and two hits a few milliseconds apart confuse it: it is evidence for single hits only.
+
+**A beat made with the tools alone.** A fresh agent that knew nothing of the bridge was given the server's tools, its guides and the
+sounds on the device, and asked for the best beat it could make in project 8. In 27 minutes, 94 tool calls and no tool error it made an
+80 s boom bap track at 84 BPM: a soul loop cut by trim into half-bar chops and reordered, layered snares, ghost notes, hats swung by 4
+ticks, a bass line in key mode, the kick ducking bass and chops, low-pass lanes, six scenes and a song of seven positions. All written
+notes played in the render; peak -1.3 dBFS. What it reported as missing, in the order of what it cost: timing finer than 4 ticks (see
+above), any guidance on making a beat, a way to copy a pattern and change one bar (its two verses share one drum pattern, and its hook
+pattern is 143 hand-written events), a reading of the key, chords and tempo of a sample (two models named different chords for one loop,
+and a vocal went in 55 cents sharp), levels or a solo of one group, and effect moves in a rendered song. Nobody had judged the track by
+ear when this was written.
+
+**The pattern features built on this, on the instrument (2026-12-25, project 7, emptied afterwards).** A two-bar pattern was written from
+a drum grid with swing 62, the snare shifted 3 ticks late, velocities humanised by 8 and a four-hit snare roll, and a second pattern as a
+copy of it with another second bar. Read back from the device: the off sixteenths of the hats stood 6 ticks late, the snares at ticks 99,
+291, 483 and 675, the roll at 699, 723 and 747 after its first hit gave way to the louder snare on the same tick, and the copy held the
+first bar unchanged and the new second bar. Played at 90 BPM, all 47 and 44 notes sounded, and the first twelve note-ons the device sent
+back for each scene came 0.6 to 3.1 ms after the places the grid had given them.
+
+**A second beat with these features, and two more device facts from it (2026-12-25).** A second fresh agent, with the grid, the feel
+fields, `copy_of` and the beats guide, made a 120 s track at 88 BPM in project 6: seven scenes in a song of eleven positions, swing 60,
+the snare 2 ticks late, ghost notes, rolls, and variations made by copying a pattern and changing bars. 100 tool calls, one tool error (a
+wrong argument name), 28 minutes. It no longer reported the writing of patterns or missing guidance as a cost. What cost it most was
+again a reading of the loop's key, tempo and bass notes, then the lack of a solo or mute for one group. It found two things, both then
+measured on project 7:
+
+- **The last three ticks of a pattern are lost on the last pass of a play.** A one-bar pattern with hits on ticks 0, 96, 376, 380 and
+  383, played for one bar at 100 BPM, sent back four note-ons, and for two bars nine: tick 383 played when the pattern went round (2.397 s)
+  and not at the end. The Mac's last clock pulse of a play comes at tick 380. A negative `shift` had carried the hat of the first beat
+  round to exactly that tick. A shift now stops at the first tick and four ticks before the end.
+- **A note can be held longer than a bar.** The bridge refused durations over 384 ticks. A pad in key mode with a 12.6 s sample and
+  release 10, played at 100 BPM, sounded for 4.85 s with a duration of 768 ticks and for 2.45 s with 384. The limit is 16 bars now; two
+  bars are what was measured.

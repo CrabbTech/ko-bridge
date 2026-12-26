@@ -149,7 +149,7 @@ def test_the_account_says_what_the_write_did(song):
     assert account.pop("fx")["after"]["type"] == "delay"
     assert account == {"pads": ["B:enter"], "patterns": [{"pattern": "A01", "events": 2, "change": "replaced"}, {"pattern": "B05", "events": 1, "change": "new"}],
                        "scenes": {"before": 3, "after": 2, "changed": [1], "removed": [3]}, "song": {"before": [3, 1, 2], "after": [1]},
-                       "scene_cursor": {"before": 2, "after": 1}, "bpm": {"before": 126.0, "after": 100.0}}
+                       "bpm": {"before": 126.0, "after": 100.0}}, "scene 3 is gone and the song with it, scene 2 is not and keeps the cursor"
 
 
 def test_the_account_reports_what_happened_and_not_what_was_asked(song):

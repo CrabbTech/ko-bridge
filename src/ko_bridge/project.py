@@ -136,6 +136,9 @@ def note_number(name: str) -> int:
     return NOTE_NAMES.index(letter) + 12 * (int(m.group(3)) + 1)
 
 
+GridBars = str | list[str] | dict[int, str]
+
+
 class NoteEvent(BaseModel):
     """One hit. Pitch, three ways: `note` (the raw byte, relative to the pad's root), `semitones` (offset from the pad's
     native pitch), or `concert` (a note name the sound should actually sound at, resolved through the library's measured
@@ -147,7 +150,10 @@ class NoteEvent(BaseModel):
     semitones: int | None = Field(default=None, ge=-60, le=60, description="offset from the pad's native pitch; alternative to note")
     concert: str | None = Field(default=None, description='note name the sound should sound at, e.g. "E3" (needs the sample pitch from the library)')
     velocity: int = Field(default=100, ge=1, le=127)
-    duration: int = Field(default=24, ge=1, le=BAR_TICKS, description="ticks; audible only in key/legato play modes")
+    duration: int = Field(default=24, ge=1, le=16 * BAR_TICKS, description="ticks, up to 16 bars; audible only in key/legato play modes")
+    roll: int | None = Field(default=None, ge=2, le=32, description="this many hits, spread evenly over `span`")
+    span: float = Field(default=1.0, gt=0, le=16, description="a roll's length in 16th steps")
+    velocity_to: int | None = Field(default=None, ge=1, le=127, description="velocity of a roll's last hit; the hits ramp from `velocity`")
 
     @model_validator(mode="after")
     def _says_each_thing_once(self) -> "NoteEvent":
@@ -157,6 +163,10 @@ class NoteEvent(BaseModel):
         # describe_project shows every event with both, and such an event can be written again
         if self.step is not None and self.tick is not None and round(self.step * STEP_TICKS) != self.tick:
             raise ValueError(f"a note event takes step or tick, not both: step {self.step:g} and tick {self.tick} are different places")
+        if self.roll is None:
+            for name, given in (("velocity_to", self.velocity_to is not None), ("span", "span" in self.model_fields_set)):
+                if given:
+                    raise ValueError(f"{name} belongs to a roll: give `roll`, the number of hits, as well, or leave {name} out")
         return self
 
     def tick_value(self) -> int:
@@ -192,6 +202,22 @@ class PatternSpec(BaseModel):
     bars: int = Field(default=1, ge=1, le=99)
     events: list[NoteEvent] = []
     lanes: list[Lane] = []
+    grid: dict[PadLabel, GridBars] = Field(default={}, description='drum grid, pad -> a bar as a string of equal steps (16 characters are 16ths): X accent, x hit, o soft, g ghost, 1-9 velocity, r two hits in the step, t three, . rest. A list is bar after bar and repeats; {"4": "..."} writes only bar 4')
+    swing: float | None = Field(default=None, ge=50, le=75, description="percent of each 8th at which its second 16th lands: 50 straight, 58 light, 66.7 triplet. Moves grid hits and events given by step")
+    shift: dict[PadLabel, int] = Field(default={}, description="ticks to move every hit of a pad: later (a lazy snare is 1 to 3) or, negative, earlier")
+    humanize: int = Field(default=0, ge=0, le=20, description="grid velocities vary by up to this much, the same on every write")
+    copy_of: int | str | None = Field(default=None, description='start from another pattern (a number in this group, or an id such as "A01"): its hits and lanes stay except where `grid` writes a pad\'s bars; `bars` defaults to its length')
+
+    @model_validator(mode="after")
+    def _can_be_expanded(self) -> "PatternSpec":
+        for pad, ticks in self.shift.items():
+            if not -95 <= ticks <= 95:
+                raise ValueError(f"shift of pad {pad} is {ticks} ticks, and it goes from -95 to 95 (96 are a beat): write the hits at another step instead")
+        if isinstance(self.copy_of, str) and not re.fullmatch(r"[A-Da-d][0-9]{2}", self.copy_of):
+            raise ValueError(f"copy_of {self.copy_of!r} is not a pattern id: give a group letter and two digits such as \"A01\", or a number for a pattern of this group")
+        if isinstance(self.copy_of, int) and not 1 <= self.copy_of <= 99:
+            raise ValueError(f"copy_of {self.copy_of} is not a pattern number: they go from 1 to 99")
+        return self
 
     @property
     def member(self) -> str:
@@ -239,8 +265,8 @@ class ProjectSpec(BaseModel):
     patterns: list[PatternSpec] = []
     scene: SceneSpec | None = Field(default=None, description="point scene 1 at these patterns for the groups named; every other scene, the song and the cursor stay. With neither `scene` nor `scenes` the scenes stay as they are, also when patterns are written (a slot without any scene gets scene 1 from them)")
     scenes: list[SceneSpec] = Field(default=[], description="scenes 1..N in order (an arrangement); REPLACES the whole scene list, so scenes beyond N are removed; overrides `scene`")
-    song: list[int] = Field(default=[], description="song order as 1-based scene numbers, played by the device's own song mode (left out, it stays; [1] when `scenes` is given)")
-    current_scene: int | None = Field(default=None, ge=1, le=99, description="the scene cursor: the scene an external MIDI START plays (left out, it stays; 1 when `scenes` is given)")
+    song: list[int] = Field(default=[], description="song order as 1-based scene numbers, played by the device's own song mode (left out, it stays; [1] when `scenes` drops a scene it names)")
+    current_scene: int | None = Field(default=None, ge=1, le=99, description="the scene cursor: the scene an external MIDI START plays (left out, it stays; 1 when `scenes` drops that scene)")
     fader_bases: list[FaderBase] = Field(default=[], description="group fader base positions and assignment (settings member)")
     fx: FxSpec | None = None
 
@@ -264,7 +290,8 @@ def _tuning(record: bytes) -> dict[str, int]:
     return {"pitch": pitch + 1, "cents": cents - 100} if cents > 50 and pitch < 12 else {"pitch": pitch, "cents": cents}
 
 
-def decode_pattern(payload: bytes) -> dict[str, Any]:
+def decode_pattern(payload: bytes, exact: bool = False) -> dict[str, Any]:
+    """A pattern member's bars, events and lanes. Lane values are rounded for reading; `exact` leaves them so that they encode to the same bytes."""
     bars, count = payload[1], payload[2]
     events, lanes = [], {}
     for i in range(count):
@@ -273,8 +300,8 @@ def decode_pattern(payload: bytes) -> dict[str, Any]:
             break
         tick = r[0] | (r[1] << 8)
         if r[2] == 1 and r[4] == 0 and r[3] < 12:      # automation record
-            lanes.setdefault(FADER_PARAMETERS[r[3]], []).append({"tick": tick, "step": round(tick / STEP_TICKS, 3),
-                                                                  "value": round((r[5] | (r[6] << 8)) / 32767, 4)})
+            value = (r[5] | (r[6] << 8)) / 32767
+            lanes.setdefault(FADER_PARAMETERS[r[3]], []).append({"tick": tick, "step": round(tick / STEP_TICKS, 3), "value": value if exact else round(value, 4)})
         else:
             number = r[2] // 8 + 1
             events.append({"tick": tick, "step": round(tick / STEP_TICKS, 3), "pad": label_for_member(number) if 1 <= number <= 12 else r[2],
@@ -356,6 +383,7 @@ def describe(tar: bytes) -> dict[str, Any]:
     return out
 
 
+PATTERN_RECORDS = 255          # events and lane points of one pattern: its header counts them in a byte
 DETAIL_RECORDS = 1200          # events and lane points one answer may carry: about 130,000 characters
 
 
@@ -655,26 +683,31 @@ def tune_to_concert(spec: ProjectSpec, base: bytes, pitch_by_slot: dict[int, flo
     return spec.model_copy(update={"pads": [tuned.get((p.group, p.pad), p) for p in spec.pads]}) if tuned else spec, said
 
 
+def pad_roots(spec: ProjectSpec, base: bytes) -> dict[tuple[str, str], int]:
+    """The root note of every pad by group and label, as the pads will be after the write: the spec's, else the archive's."""
+    roots = {(name.split("/")[1].upper(), label_for_member(int(name[-2:]))): p[24]
+             for name, p in member_payloads(base).items() if name.startswith("pads/") and len(p) >= 26}
+    return {**roots, **{(pad.group, pad.pad): pad.root for pad in spec.pads}}
+
+
 def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], settings_template: bytes | None = None,
                 pitch_by_slot: dict[int, float] | None = None) -> dict[str, Any]:
     """Lower a ProjectSpec onto the slot's current archive as an epsysex ep.project.v1 document. The document has a scene
     list only when the spec has one or the slot has no scene yet; else the scenes member is patched in the bytes the spec
-    names (rawMembers), or left out of the document when it names none.
+    names (rawMembers), or left out of the document when it names none. The patterns must be plain ones (groove.expand).
 
     `pitch_by_slot` gives each sample's native sounding pitch as a MIDI number (from the library) for `concert` events."""
     files = member_payloads(base)
-    roots: dict[tuple[str, str], int] = {}
+    roots = pad_roots(spec, base)
     slots: dict[tuple[str, str], int] = {}
     for name, p in files.items():
         if name.startswith("pads/") and len(p) >= 26:
             group, number = name.split("/")[1].upper(), int(name[-2:])
-            roots[(group, label_for_member(number))] = p[24]
             slots[(group, label_for_member(number))] = struct.unpack_from("<H", p, 1)[0]
     doc: dict[str, Any] = {"schema": "ep.project.v1", "product": "ep133"}
 
     pads = []
     for pad in spec.pads:
-        roots[(pad.group, pad.pad)] = pad.root
         slots[(pad.group, pad.pad)] = pad.slot
         trim_end = pad.trim_end
         if pad.slot and pad.slot in frames_by_slot:
@@ -729,6 +762,9 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
                     raise ValueError(f"{lane.parameter} lane point at tick {tick} is beyond the {pat.bars}-bar pattern {pat.id}")
                 automation.append({"tick": tick, "parameterID": FADER_PARAMETERS.index(lane.parameter),
                                    "value": int(round(pt.value * 32767))})
+        if len(events) + len(automation) > PATTERN_RECORDS:
+            raise ValueError(f"pattern {pat.id} has {len(events)} hits and {len(automation)} lane points, and a pattern holds at most {PATTERN_RECORDS} together: "
+                             "thin it out, or split it into shorter patterns that scenes play one after another")
         entry: dict[str, Any] = {"id": pat.id, "bars": pat.bars, "events": events}
         if automation:
             entry["automation"] = automation
@@ -760,10 +796,13 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
             refs = {g: scene.patterns.get(g) or current.get(g) or 1 for g in "ABCD"}
             add_missing(refs)
             chunks.append({"groupPatterns": [refs[g] for g in "ABCD"], "timeSignature": list(scene.time_signature)})
-        song = [int(s) for s in spec.song] or [1]
+        held = list(_song(member)) if defined else []       # stays when the new list still has every scene it names
+        song = [int(s) for s in spec.song] or (held if held and all(1 <= s <= len(chunks) for s in held) else [1])
         if any(s < 1 or s > len(chunks) for s in song):
             raise ValueError(f"song {song} references a scene outside 1..{len(chunks)}")
-        cursor = spec.current_scene if spec.current_scene is not None else 1
+        cursor = spec.current_scene
+        if cursor is None:
+            cursor = member[SCENE_CURSOR_OFFSET] if defined and 1 <= member[SCENE_CURSOR_OFFSET] <= len(chunks) else 1
         if cursor > len(chunks):
             raise ValueError(f"current_scene {cursor} is outside the {len(chunks)} scenes written")
         doc["scenes"] = chunks
@@ -838,10 +877,13 @@ def to_document(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], 
 def compile_spec(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int], settings_template: bytes | None = None,
                  pitch_by_slot: dict[int, float] | None = None, kept: Kept | None = None) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
     """The archive a spec makes of the slot's current one, the document in between, and what changes in the slot. `kept` comes from
-    keep_unset(): of those pads only the fields named there are written."""
+    keep_unset(): of those pads only the fields named there are written. `groove` in the changes says what became of the patterns that use
+    a grid, swing, a shift, humanize, a roll or copy_of."""
+    from .groove import expand           # it builds on this module
     if not is_whole(base):
         raise ValueError("the slot holds only a part of a project archive (a write to it was cut short), and building on that would lose the rest: "
                          "put a whole one back first (restore_checkpoint)")
+    spec, grooves = expand(spec, base)
     spec, tuning = tune_to_concert(spec, base, pitch_by_slot or {})
     doc = to_document(spec, base, frames_by_slot, settings_template, pitch_by_slot=pitch_by_slot)
     if kept:
@@ -854,10 +896,11 @@ def compile_spec(spec: ProjectSpec, base: bytes, frames_by_slot: dict[int, int],
                 whole.append(pad)
         doc = {**doc, "pads": whole, "rawMembers": [*doc.get("rawMembers", []), *records]}
     tar = compile_project(doc, base_archive=base)
-    return tar, doc, {**changes(base, tar), **({"concert_tuning": tuning} if tuning else {})}
+    return tar, doc, {**changes(base, tar), **({"concert_tuning": tuning} if tuning else {}), **({"groove": grooves} if grooves else {})}
 
 
 def concert_slots(spec: ProjectSpec) -> bool:
+    """Whether the spec has concert notes. The answer is the same before groove.expand: it takes such notes only from events of the spec."""
     return any(ev.concert is not None for pat in spec.patterns for ev in pat.events)
 
 
