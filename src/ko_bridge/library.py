@@ -27,7 +27,7 @@ CATEGORIES = ("kick", "snare", "rim", "clap", "hat_closed", "hat_open", "ride", 
               "conga", "bongo", "cowbell", "clave", "perc", "bass", "sub", "reese", "chord", "pad", "string", "piano", "keys", "organ",
               "pluck", "stab", "lead", "brass", "wind", "guitar", "bell", "vocal", "fx", "texture", "loop", "note", "phrase", "hit", "unknown")
 DESCRIPTORS = ("short", "medium", "long", "sustained", "decaying", "bright", "dark", "punchy", "soft", "noisy", "tonal", "pitched",
-               "stereo", "low", "high")
+               "stereo", "low", "high", "clangy")
 BANKS = (("kick", 1, 99), ("snare", 100, 199), ("hat", 200, 299), ("perc", 300, 399), ("bass", 400, 499), ("melodic", 500, 599), ("user", 600, 999))
 BANK_CATEGORY = {"kick": "kick", "snare": "snare", "hat": "hat_closed", "perc": "perc", "bass": "bass", "melodic": "keys"}
 ExtractMode = Literal["hits", "notes", "phrases", "events", "windows"]
@@ -136,19 +136,59 @@ def _f0(seg: np.ndarray, sr: int, fmin: float = 30.0, fmax: float = 2500.0) -> t
     if hi <= start + 1:
         return None, 0.0
     lag = start + int(np.argmax(ac[start:hi]))
+    # For a periodic tone the autocorrelation at every multiple of the period is as high as at the period, and a period that is not
+    # a whole number of samples is sampled off its top: an electric piano at 522 Hz (89.8 samples) read 0.981 at lag 90 and 0.986 at
+    # lag 358, and was filed two octaves low (2026-12-26). So the period is the shortest lag whose peak, taken between the samples,
+    # comes within 3 % of the highest.
+    def top(i: int) -> tuple[float, float]:
+        a, b, c = ac[i - 1], ac[i], ac[i + 1]
+        denom = a - 2 * b + c
+        shift = 0.5 * (a - c) / denom if denom != 0 else 0.0
+        return i + shift, b - 0.25 * (a - c) * shift
+    # The longer lag still says how long the period is, and says it better: divided by the periods in it, its error is divided too. That
+    # piano's hammer rings at 5.76 times the note and pulls the first peak to 91 samples, 25 cents flat; 358.4 / 4 is right within 2.
+    length, best = top(lag)
+    for i in range(max(start, 2), int(lag * 0.6)):          # a shorter period is at most half as long; ripples beside the top are not one
+        if ac[i] >= ac[i - 1] and ac[i] > ac[i + 1] and top(i)[1] >= 0.97 * best:
+            length /= max(1, round(length / top(i)[0]))
+            lag = i
+            break
     conf = float(ac[lag] / (ac[0] + 1e-12))
-    # no octave correction: for a periodic tone the autocorrelation at twice the period is as high as at the period,
-    # so the highest peak (the shortest strong period) is the fundamental; TE's root-note metadata is kept beside it
-    a, b, c = ac[lag - 1], ac[lag], ac[lag + 1]
-    denom = a - 2 * b + c
-    if denom != 0:
-        lag = lag + 0.5 * (a - c) / denom
+    lag = length
     if not np.isfinite(lag) or lag <= 0 or not np.isfinite(conf):
         return None, 0.0
     f0 = float(sr / lag)
     if not (fmin * 0.5 <= f0 <= fmax * 2):
         return None, 0.0
     return f0, max(0.0, min(1.0, conf))
+
+
+CLANG_DB = -20.0            # a partial between the harmonics this close to the strongest one is heard as metal, and as a note of its own
+
+
+def _clang(seg: np.ndarray, sr: int, f0: float) -> tuple[float, float] | None:
+    """The strongest partial that is no harmonic of the note: its level under the strongest partial in dB, and how many times the note it
+    is. A bell or an electric piano's hammer has one. In one note it is colour; every note of a chord brings its own, and they are in no
+    key: an electric piano with one at 5.76 times the note, 12.5 dB down, was called "clanging and atonal" in chords (2026-12-27)."""
+    if len(seg) < 0.08 * sr:
+        return None
+    n = 1 << 16
+    spec = np.abs(np.fft.rfft((seg - seg.mean()) * np.hanning(len(seg)), n))
+    freqs = np.fft.rfftfreq(n, 1 / sr)
+    ratio = freqs / f0
+    apart = np.abs(ratio - np.round(ratio)) * f0
+    # further from a harmonic than the window's own width and than a detuned or bent harmonic strays, above the first and up to the twelfth
+    between = (ratio > 1.2) & (ratio < 12.0) & (apart > np.maximum(3.0 * sr / len(seg), 0.035 * freqs)) & (freqs < 0.45 * sr)
+    if not between.any():
+        return None
+    i = int(np.argmax(np.where(between, spec, 0.0)))
+    if not (spec[i] >= spec[i - 1] and spec[i] >= spec[i + 1]):
+        return None                                         # the flank of a harmonic, not a partial
+    return float(20 * np.log10(spec[i] / (spec.max() + 1e-18) + 1e-12)), float(ratio[i])
+
+
+def clangs(f: dict[str, Any]) -> bool:
+    return f.get("clang_db") is not None and f["clang_db"] > CLANG_DB          # 0.0 is the loudest there is
 
 
 def features(x: np.ndarray, sr: int, channels: int = 1, name: str | None = None) -> dict[str, Any]:
@@ -227,6 +267,7 @@ def features(x: np.ndarray, sr: int, channels: int = 1, name: str | None = None)
     # decay shape: how much level is left a third and two thirds of the way through
     third = max(1, len(env) // 3)
     late_db = float(np.mean(env[2 * third:])) - peak_db if len(env) > 3 else -60.0
+    clang = _clang(x[onset: onset + int(0.15 * sr)], sr, f0) if f0 and conf >= 0.85 and flatness < 0.08 else None
     return {
         "flatness": round(flatness, 3), "bandwidth_hz": round(bandwidth), "mid_share": round(mid_share, 3), "presence_share": round(presence_share, 3),
         "crest": round(crest, 1), "late_level_db": round(late_db, 1),
@@ -239,6 +280,7 @@ def features(x: np.ndarray, sr: int, channels: int = 1, name: str | None = None)
         "pitch_class": None if midi is None else _PITCH_CLASSES[int(round(midi)) % 12],
         "pitch_drift_cents": pitch_drift_cents,
         "pitch_stable": pitch_stable,
+        "clang_db": None if clang is None else round(clang[0], 1), "clang_ratio": None if clang is None else round(clang[1], 2),
         "name_pitch_hint": hint["pitch_class"] if hint else None,
         "stereo": channels > 1,
     }
@@ -335,6 +377,8 @@ def descriptors(f: dict[str, Any]) -> list[str]:
         out.append("low")
     if (f.get("high_share") or 0) > 0.5:
         out.append("high")
+    if clangs(f):
+        out.append("clangy")
     return out
 
 
@@ -359,6 +403,8 @@ def character(record: dict[str, Any]) -> str:
     words.append("clicky attack" if (f.get("crest") or 0) > 6 and att < 5 else "hard attack" if att < 10 else "soft attack" if att > 60 else "medium attack")
     late = f.get("late_level_db", -60)
     words.append("sustains" if late > -12 else "rings" if late > -30 else "decays fast")
+    if clangs(f):
+        words.append(f"also rings at {f['clang_ratio']:g} times its note ({f['clang_db']:.0f} dB), which clashes in chords")
     if f.get("stereo"):
         words.append("stereo" + (" wide" if (f.get("stereo_width") or 0) > 0.5 else ""))
     return ", ".join(words)

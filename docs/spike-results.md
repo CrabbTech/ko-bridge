@@ -480,3 +480,126 @@ measured on project 7:
 - **A note can be held longer than a bar.** The bridge refused durations over 384 ticks. A pad in key mode with a 12.6 s sample and
   release 10, played at 100 BPM, sounded for 4.85 s with a duration of 768 ticks and for 2.45 s with 384. The limit is 16 bars now; two
   bars are what was measured.
+
+## Addendum 2026-12-25: why one beat was a tangle and the next was not, measured group by group
+
+The owner heard both beats of the day. Of the first: "the sounds chosen are generally good", but "a spaghettified mess", "the rhythm and
+melody are bizarre and unpleasant". Of the second: "substantially better". Both use the same soul loop (slot 646) under new drums and a
+new bass. To find the difference, each project was copied into project 7, a scene was added for each group alone, and the hook was
+recorded four times. The notes below were read from those recordings by spectral peaks (tuning and pitch classes) and by autocorrelation
+below 260 Hz (the bass note of each beat). The method read an Em7 chord sample as E, G, B, D and five single-note factory sounds as the
+notes in their names, and synthetic chords at 0, +35 and -20 cents within 1 cent.
+
+**The loop.** 12.632 s: 4 bars at 76.0 BPM, starting on a beat. C minor, 33 cents sharp. Bars: C#maj7, G7, Cm, Cm. It has a bass line of
+its own.
+
+| | First beat (84 BPM, loop +1.62 semitones) | Second beat (88 BPM, loop +2.54 semitones) |
+| --- | --- | --- |
+| Loop as it sounds | D minor, 6 cents flat; bars in the hook Dm, Am7, Dm, F (slices reordered) | D# minor, 13 cents flat; bars E, A#7, D#m, D#m (the loop's own order) |
+| Loop's own bass, per beat | D A A A# C . . F, twice | E E E . G+ G+ G+ D# D# A# D# D# D# A# A# B (G+ is halfway between G and G#) |
+| Added bass, per beat | F F A A C C . E, then F F A A C C G G# | E+ E E E A# . G A# D# B D# E D# A A# B (E+ is halfway between E and F) |
+| Both basses on different notes | 9 of the 13 beats where both sound, two of them a semitone apart | the added bass starts every bar on the root of the loop's chord (E, A#, D#, D#), within half a semitone in the first |
+| Lead | 24 notes on an electric piano and a voice; in two of four bars its strongest notes were G, D, G#, B against the loop's A, F, D, C | 2 events: a sung phrase and a saxophone lick from the same recording, 8 dB under the drums |
+| Hits in the hook pattern | drums 143, bass 20, loop 11, lead 24 | drums 118, bass 21, loop 9, lead 2 |
+| Levels alone, RMS dBFS | drums -19.0, bass -20.9, loop -20.0, lead -21.8 | drums -18.9, bass -20.7, loop -20.2, lead -27.3 |
+
+So the first beat had two bass lines that disagreed and a lead written without knowing the loop's notes; the second had one bass line in
+effect, because the added one kept to the loop's chords, and no invented melody. Neither agent could read the loop: two listening models gave two
+different chord progressions for it, and neither matched what is measured here.
+
+**Time stretch keeps the key.** The loop on a pad with time_mode "bpm" and sample_bpm 76, in a project at 88 BPM, sounded for 10.95 s
+(12.632 * 76 / 88 = 10.91) and still read as C minor, 32 cents sharp; unstretched, 12.65 s and 33 cents. The agreement of the spectral
+peaks on one tuning fell from 0.81 to 0.21 under the stretch: the pitch is smeared. How that sounds was not judged.
+
+**Lyria does not keep the key it is asked for.** Read the same way, the groove asked for in E minor at 90 BPM (24 December) is in F
+minor at 90.0 BPM, and the example song asked for in A minor at 112 BPM reads as F# major or D# minor at 112.0 BPM. Tempo was kept both
+times, the key neither time. The older note that the bridge's rough key estimate "has been wrong on pieces with a clear key" compared it
+with the key that was asked for, not with the key that was played.
+
+**The tools built from this, on the instrument (2026-12-25, project 7, emptied afterwards).** `analyze_music` on slot 646 answered with
+the reading above in about 2,000 characters, and with a target of 88 BPM gave the loop as it sounds there: D# minor, 13 cents flat, bars
+Emaj7, A#7, D#m, D#m, which is what the recording of the second beat's loop group had shown. `play_pattern(scene=4, stems=True)` on copies
+of both beats played each group alone in turn, about three minutes for four groups of four bars, and each time left the project at
+exactly the bytes it had held, with its song and scene cursor. For the first beat it reported the bass and the loop on different bass
+notes in 7 of the 11 beats where both sound, and the lead a semitone from the others' notes in two of four bars. For the second it
+reported the bass and the loop on different notes in 8 of 15 beats (F against E, G against G#, B against A#) and nothing about the lead.
+So the beat that was preferred is not clean by this measure either; whether a beat with one bass line sounds better still is the next
+thing to hear. A first version of the rule called a lead that dipped to D3 a second bass; a bass is now a note below C3.
+
+**A third beat, with these tools (2026-12-25, project 7).** A third fresh agent read the loop with `analyze_music` twenty seconds into its
+session, pitched it by 3 semitones less 27 cents for 89 BPM, and wrote the bass with `tuning_cents`. 91 tool calls, 31 minutes, a 140 s
+song of nine scenes in thirteen positions. It left no record in the library; the first two agents had left 47 and 127 clips there from
+guessing at notes. Its hook, recorded group by group: loop and bass 4 cents apart (15 in the second beat), the bass on the root of the
+loop's chord at the start of every bar (E, A#, D#, D#), bass and loop on different notes in 9 of the 13 beats where both sound. Above
+8 kHz the whole song is 11 dB stronger than the second beat. How it sounds had not been judged when this was written.
+
+What the run corrected in the tools:
+- The warning about notes a semitone apart called a loop on Emaj7 wrong against a bass on E, because of the chord's own D#. A semitone
+  that one group plays inside its own bar is harmony and no longer counts. With that, the warning is given for the first beat (its lead's
+  G# and B against A and C) and for neither of the two later ones.
+- Two bass lines on different notes are in all three beats, the preferred one included, in 7 of 11, 8 of 15 and 9 of 13 beats. The
+  sentence about it now states the fact and no longer tells the agent to keep one bass. What does separate the first beat from the
+  second: its bass began no bar on the root of the loop's chord (F, C, F, C under Dm, Am7, Dm, F), and the second's began every bar on it.
+- A slot number given as a number instead of text was refused six times; it is accepted now.
+- `render_song(positions=[3, 4, 10])` played two scenes and then failed on the third, because `positions` are scene numbers and the
+  agent meant places in the song. The numbers are checked before anything plays, and the message says what they are.
+
+**A verdict on the third beat, and a jam to order (2026-12-26, project 5).** The owner on the third beat: "it's better! Its unclear what
+the beats are trying to achieve. They need a strong direction from the beginning." Asked for one, he gave it: a lo-fi hip hop jam in
+A flat minor with room to improvise guitar over. Before the run the beats guide got an opening part, "Direction before sounds" (four
+lines to write first: style and mood, the one idea, the key, what the beat is for; the idea alone first, heard in bar one, other sections
+made by taking parts away), a part "A beat to play over", and a lo-fi tempo range and grid. Checked on the instrument first: five
+`concert` notes at one step on one pad in key mode sound as a chord (the recording read G# B D# F#, 4 cents flat). C flat and F flat,
+which A flat minor needs, were refused as note names and are accepted now.
+
+A fresh agent with only the server and the owner's sentence made a 5 minute 28 song at 76 BPM: six scenes of eight bars in thirteen
+positions, one electric piano loop (Abm9, Emaj7, Dbm9, Ebm7, home in bar 8), no lead, bar 8 nearly empty. 97 tool calls, no errors,
+about 45 minutes. Read from the recording section by section: G# minor in all thirteen, 2 cents flat, the bass on the chart's roots.
+Between 250 Hz and 1.2 kHz the song has 5 dB less of its energy than the third beat, and 5 dB less between 1.2 and 2 kHz. A blind
+`listen` beforehand had called the third beat's idea "clear in the first four bars", which the owner did not find: a model's word on
+direction is worth little. How the jam sounds had not been judged when this was written.
+
+What the run corrected:
+- The library had the factory electric piano (slot 515) at C3. It sounds at C5: 522 Hz at full level, 131 Hz at -55 dB. The agent's
+  chords came out two octaves high, in the guitar's range, and tuning, note names and the clash report all looked right, since none
+  of them reads octaves; it noticed from the missing energy below 250 Hz. Cause: the period, 89.8 samples, is sampled off its top at
+  lag 90 (0.981) and nearer it at lag 358 (0.986), and the estimator took the highest sample. It now takes the shortest period whose
+  peak, read between the samples, is within 3 % of the highest. Of 711 library sounds 35 moved, all upward by one or two octaves
+  (or from one unpitched reading to another); the 19 confident ones were checked against their spectra, where the old pitch lay 17
+  to 83 dB under the strongest partial in all but one. Among them: "string_pluck_A3" from A2 to A3, "mute strato" and "high pan" onto
+  the device's own root notes. The index was corrected in place, with a copy beside it.
+- A first voicing of the chords read as B major, the relative major, and cost a render: the guide says to keep the key's own note
+  lowest and frequent.
+
+Not built, from the agent's log: a chord helper (names in, voicings out), the names of the notes that were not played when the voices
+ran out (only their number is given), an argument the server does not know is dropped without a word (`text` for `query`), fader
+values in Hz, a pitch wobble on the keys, a faster song render.
+
+**The jam's verdict, and a second one (2026-12-27, project 3).** The owner on the jam: "safe rather than distinctive is a perfect summary.
+The main instrument on the track is clanging and atonal as well."
+
+Why it clanged, measured on the take of the electric piano alone:
+- The factory "epiano 360" (slot 515) has a hammer partial at 5.76 times its note (3,010 Hz over 522.8), 12.5 dB under the note in the
+  first 150 ms. Played one to two octaves down in five-note chords, it put partials at 597, 1,063, 1,339, 1,423 and 1,790 Hz, 11 to 19 dB
+  under the strongest one. Those are D, C, E, F and A, each 25 to 34 cents sharp: none is in the chord, four are not in the key.
+- 11.9 dB under the whole was the energy more than 30 cents from any harmonic of the written notes in the attack, 19.0 dB in the sustain.
+- Nothing had said so. analyze_music read the right key and a tuning of -2 cents, because the fundamentals were right; `listen`, asked
+  for anything "harsh, metallic or out of tune", found nothing in it, before the verdict and again after it.
+- Correcting the octave the day before had also filed the sound 25 cents flat (515.3 Hz): the hammer pulls the first peak of the
+  autocorrelation. Concert notes written after that would have been sharp by as much. The jam was written before it and was in tune.
+
+What changed: the period is read from the longer lag divided by the periods in it (523.1 Hz); a sound with a partial between its
+harmonics less than 20 dB under its strongest gets the label "clangy" and a sentence in its character (26 of 727: congas, bongos, a
+cowbell, and some melodic sounds); the beats guide says never to build chords from one, and that a style is not an idea.
+
+The second jam, written by hand on this machine and not by a fresh agent: 74 BPM, one chord a bar, E flat held in every chord while
+the bass sinks a half step a bar (Abm(add9), Eb7/G, Abm9/Gb, Db9/F, Emaj9, Eb7sus4 to Eb7, Abm(add9), Abm), a chord that skips like a record and a
+record that brakes to a stop, cut from the jam's own recording, and a breakdown with the chords an octave down. The chords are nine rendered
+stereo samples of a piano with harmonic partials only (slots 668-676, one pad each), with tape wobble of 6 cents. Off the written
+notes in the recording: 30 to 35 dB under the whole in the attack, 34 to 36 in the sustain. The first version held B flat and E flat through every
+chord and read as D# minor; more A flat in three chords and two bars of home at the end made it G# minor, by a small margin, since the held E flat stays strong: of
+the full recording's thirteen sections eleven read G# minor and two D# minor, all within a cent of concert pitch.
+
+Met on the way, not fixed: replacing a stereo sample that pads of the active project use makes the device store those pads' trim length doubled
+(225,000 for 112,500 frames). It corrects that in the next write, so the write reads back differently, and the bridge reports a slot in an
+unknown state. Writing the pads again cured it.

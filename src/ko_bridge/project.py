@@ -122,7 +122,6 @@ class PadChange(PadSpec):
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-FLATS = {"DB": "C#", "EB": "D#", "GB": "F#", "AB": "G#", "BB": "A#"}
 
 
 def note_number(name: str) -> int:
@@ -130,10 +129,8 @@ def note_number(name: str) -> int:
     m = re.fullmatch(r"\s*([A-Ga-g])([#b]?)(-?\d+)\s*", str(name))
     if not m:
         raise ValueError(f"{name!r} is not a note name like E3 or Bb2")
-    letter = (m.group(1).upper() + ("#" if m.group(2) == "#" else "")).upper()
-    if m.group(2) == "b":
-        letter = FLATS[(m.group(1).upper() + "B")]
-    return NOTE_NAMES.index(letter) + 12 * (int(m.group(3)) + 1)
+    # by arithmetic, so that the names of flat keys work too: Cb4 is B3, Fb3 is E3, E#3 is F3, B#3 is C4
+    return NOTE_NAMES.index(m.group(1).upper()) + {"#": 1, "b": -1, "": 0}[m.group(2)] + 12 * (int(m.group(3)) + 1)
 
 
 GridBars = str | list[str] | dict[int, str]
@@ -261,6 +258,7 @@ class FaderBase(BaseModel):
 class ProjectSpec(BaseModel):
     """Everything write_project can change in a slot. Unmentioned members, pads and patterns are preserved."""
     bpm: float | None = Field(default=None, ge=40, le=399)
+    tuning_cents: int = Field(default=0, ge=-50, le=50, description="cents from standard pitch that concert notes aim at: a loop's tuning from analyze_music, so that bass and lead are in tune with it")
     pads: list[PadSpec] = []
     patterns: list[PatternSpec] = []
     scene: SceneSpec | None = Field(default=None, description="point scene 1 at these patterns for the groups named; every other scene, the song and the cursor stay. With neither `scene` nor `scenes` the scenes stay as they are, also when patterns are written (a slot without any scene gets scene 1 from them)")
@@ -658,8 +656,9 @@ def _nearest(midi_note: float) -> int:
 
 
 def tune_to_concert(spec: ProjectSpec, base: bytes, pitch_by_slot: dict[int, float]) -> tuple[ProjectSpec, dict[str, str]]:
-    """The spec with the cents that bring the sample of each pad played by `concert` names to its nearest semitone, and for each such
-    pad what was done. A pad whose cents were given is left alone, and so is one the spec does not list: its record is not written."""
+    """The spec with the cents that bring the sample of each pad played by `concert` names to its nearest semitone, or `tuning_cents` from
+    it, and for each such pad what was done. A pad whose cents were given is left alone, and so is one the spec does not list: its record
+    is not written."""
     listed = {(p.group, p.pad): p for p in spec.pads}
     files, tuned, said = member_payloads(base), {}, {}
     for group, label in sorted({(pat.group, ev.pad) for pat in spec.patterns for ev in pat.events if ev.concert is not None}):
@@ -669,9 +668,13 @@ def tune_to_concert(spec: ProjectSpec, base: bytes, pitch_by_slot: dict[int, flo
         native = pitch_by_slot.get(slot)
         if native is None or pad and "cents" in pad.model_fields_set:
             continue
-        cents = round((_nearest(native) - native) * 100)
-        measured = f"slot {slot} was measured {abs(cents)} cents {'above' if cents < 0 else 'below'} {NOTE_NAMES[_nearest(native) % 12]}{_nearest(native) // 12 - 1}"
-        if not cents or not pad and now["cents"] == cents:
+        off = round((_nearest(native) - native) * 100)
+        cents = max(-99, min(99, off + spec.tuning_cents))          # what a pad's cents can hold
+        measured = f"slot {slot} was measured {abs(off)} cents {'above' if off < 0 else 'below'} {NOTE_NAMES[_nearest(native) % 12]}{_nearest(native) // 12 - 1}"
+        if spec.tuning_cents:
+            measured += f", and tuning_cents aims {abs(spec.tuning_cents)} cents {'above' if spec.tuning_cents > 0 else 'below'} that"
+        # a record holds -60 cents as one semitone down and 40 up
+        if not cents or not pad and (now["cents"] == cents or spec.tuning_cents and (now["cents"] - cents) % 100 == 0):
             continue
         if pad is None:
             said[f"{group}:{label}"] = f"not tuned, because the pad is not in the spec: {measured}; assign_pads with cents={cents} and keep_unset=True tunes it"

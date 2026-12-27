@@ -220,3 +220,34 @@ def test_load_and_delete_on_the_connected_device(tmp_path):
         assert L.Library().get(r["slot"]) is None
     finally:
         srv.forget_sound(rid, delete_file=True)
+
+
+# ----------------------------------------------------------------------------- the octave of a measured pitch
+
+def _tone(partials, sr=46875, seconds=1.0):
+    t = np.arange(int(sr * seconds)) / sr
+    return (sum(a * np.sin(2 * np.pi * hz * t) for hz, a in partials) * np.exp(-2 * t) * 0.5).astype(np.float32)
+
+
+@pytest.mark.parametrize("partials, midi", [
+    ([(522.0, 1.0), (1044.0, 0.26)], 72),                    # the factory "epiano 360": filed at C3 until 2026-12-26, two octaves low
+    ([(880.0, 1.0)], 81), ([(197.0, 1.0), (394.0, 0.3), (591.0, 0.2)], 55),
+    ([(65.4, 1.0)], 36), ([(110.0, 1.0), (220.0, 0.5), (330.0, 0.3)], 45),
+    ([(131.0, 0.5), (262.0, 1.0), (393.0, 0.3)], 48)])       # a second partial louder than the first is still its octave, not the note
+def test_a_pitch_is_filed_in_its_own_octave(partials, midi):
+    """A period that is not a whole number of samples is sampled off its top, and a multiple of it then scored higher."""
+    f = L.features(_tone(partials), 46875)
+    assert abs(f["midi_note"] - midi) < 0.3 and f["pitch_confidence"] > 0.9, f
+
+
+def test_a_hammer_that_is_no_harmonic_neither_bends_the_pitch_nor_goes_unsaid():
+    """The factory "epiano 360": its hammer at 5.76 times the note read 25 cents flat, and its chords were called "clanging and atonal"."""
+    piano = [(522.8, 1.0), (1045.6, 0.4), (3010.0, 0.24)]
+    f = L.features(_tone(piano), 46875)
+    assert abs(1200 * np.log2(f["f0_hz"] / 522.8)) < 6, f
+    assert abs(f["clang_ratio"] - 5.76) < 0.02 and -14 < f["clang_db"] < -11
+    assert "clangy" in L.descriptors(f) and "times its note" in L.character({"features": f})
+    clean = L.features(_tone([(k * 261.6, 0.8 ** k) for k in range(1, 9)]), 46875)
+    assert "clangy" not in L.descriptors(clean), clean
+    assert "clang" not in L.character({"features": {}})
+    assert L.clangs({"clang_db": 0.0}) and not L.clangs({"clang_db": -24.0}) and not L.clangs({})

@@ -332,7 +332,7 @@ def test_the_guides_have_it():
 
 def test_every_bar_in_the_beats_guide_is_a_bar_of_sixteenths():
     bars = re.findall(r'"([Xxogrt.1-9]{5,})"', knowledge.BEATS)
-    assert len(bars) == 21 and {len(bar) for bar in bars} == {16}
+    assert len(bars) == 24 and {len(bar) for bar in bars} == {16}
     for bar in bars:
         assert _hits(_grid(bar))
 
