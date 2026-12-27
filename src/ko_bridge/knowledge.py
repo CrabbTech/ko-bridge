@@ -231,6 +231,9 @@ write four lines and tell the human what they are:
    style and mood   in words a listener would use, with the tempo and swing that style has. What the human asked for comes first; what
                     they left open you decide, and say so.
    the one idea     the two or four bars a listener would remember: a chord loop, a chop, a bass riff, a drum figure. One, not three.
+                    A style is not an idea, and neither is "warm chords over a slow beat": say what happens in it that does not happen in
+                    every other track of the style (the bass sinks a half step a bar under one held note; the record brakes to a stop). A
+                    jam in the right key, tempo and style without one was "safe rather than distinctive", the owner agreed (2026-12-27).
    the key          if one was asked for, or a player or singer will join: then concert pitch (tuning_cents 0), tonal sounds written
                     with "concert" notes, and a loop only if analyze_music reads it within 10 cents of concert pitch or you bring it there.
    what it is for   to stand alone, or to carry a voice or a player (then see "A beat to play over" below).
@@ -300,7 +303,12 @@ Then hold everything to it:
    let the kick duck it with the sidechain (fx.sidechain_sources and sidechain_destinations).
    Chords need no chord sample: several events at one step on one pad in "key" mode, each with its own "concert" note, sound together
    (five notes of an electric piano were measured 2026-12-26, in tune within 4 cents). Give them a duration, keep the top note below C5,
-   and count the voices: a five-note chord that rings into the next one holds ten. In a minor key put the key's own note lowest and
+   and count the voices: a five-note chord that rings into the next one holds ten. Never build chords from a sound labelled "clangy": it
+   has a partial that is no harmonic of its note, every note of the chord brings its own, and they are in no key. "epiano 360" (slot 515)
+   rings at 5.76 times the note, so its A flat minor chords also held D, C, E, F and A, 11 dB under the strongest note, and the owner heard
+   "clanging and atonal" (2026-12-27) where analyze_music read the right key and a clean tuning. Play a sound near its own pitch too: two octaves down
+   its hammer is a slow knock in the middle of the chord. A chord can also be one sample: render or record it, upload it in stereo, one pad
+   a chord. It takes one voice, and it can carry tape wobble and a room of its own. In a minor key put the key's own note lowest and
    often: voicings that lean on the third and the seventh read as the relative major (a first try at A flat minor read B major).
 
 9. Sections. A song is scenes, and a scene names one pattern for each group. Make each section's pattern a variation with `copy_of`
@@ -320,13 +328,14 @@ Then hold everything to it:
     the last pass. play_pattern(scene=n, stems=True) plays each group alone and answers with their levels, their notes and the clashes
     between them: do it once the parts are in, before polishing. In the beat the owner preferred, drums were 2 dB above bass and loop,
     and the lead 8 dB below the drums. Compare the band balance between sections with measure_take. The timing grade reads soft attacks and hits that sound
-    together as late or early: believe it for single drum hits only. listen gives a second opinion that is often wrong about single hits; asked blind for style, mood and main idea it catches a beat that reads as another style, and no more: it called the idea of a beat clear that the owner called aimless. The human's ears decide: give them the WAV path and ask.
+    together as late or early: believe it for single drum hits only. listen gives a second opinion that is often wrong about single hits; asked blind for style, mood and main idea it catches a beat that reads as another style, and no more: it called the idea of a beat clear that the owner called aimless, and an electric piano "warm", with nothing metallic or out of tune, that the owner heard clang. The human's ears decide: give them the WAV path and ask.
 
 A beat to play over. When the human will play or sing on it, the beat is the band and they are the lead:
    - No lead and no melody of its own: no hook line, no chop that sings in the player's range. A guitar's notes lie between 80 Hz and
      1.2 kHz and its bite at 2 to 4 kHz, a voice's between 100 Hz and 1 kHz: keep the chords soft, long and dark there (a "lowpass" lane
      on their group, amplitude below the drums), and put nothing bright and busy against it.
-   - Plain, slow harmony: one chord for a bar or two, a four- or eight-bar progression that comes home to the key's own chord, the bass
+   - Room is not blandness: the beat still needs its one idea, in the harmony, the bass or the sound, where it is not in the player's way.
+   - Slow harmony: one chord for a bar or two, a four- or eight-bar progression that comes home to the key's own chord, the bass
      on the roots. The player has to hear where the one is and which chord is coming.
    - Concert pitch and the key that was asked for, checked: analyze_music on a take of the chords alone must read that key and a tuning
      within 10 cents. Its names are in sharps: A flat minor reads G# minor.

@@ -574,3 +574,31 @@ What the run corrected:
 Not built, from the agent's log: a chord helper (names in, voicings out), the names of the notes that were not played when the voices
 ran out (only their number is given), an argument the server does not know is dropped without a word (`text` for `query`), fader
 values in Hz, a pitch wobble on the keys, a faster song render.
+
+**The jam's verdict, and a second one (2026-12-27, project 3).** The owner on the jam: "safe rather than distinctive is a perfect summary.
+The main instrument on the track is clanging and atonal as well."
+
+Why it clanged, measured on the take of the electric piano alone:
+- The factory "epiano 360" (slot 515) has a hammer partial at 5.76 times its note (3,010 Hz over 522.8), 12.5 dB under the note in the
+  first 150 ms. Played one to two octaves down in five-note chords, it put partials at 597, 1,063, 1,339, 1,423 and 1,790 Hz, 11 to 19 dB
+  under the strongest one. Those are D, C, E, F and A, each 25 to 34 cents sharp: none is in the chord, four are not in the key.
+- 11.9 dB under the whole was the energy more than 30 cents from any harmonic of the written notes in the attack, 19.0 dB in the sustain.
+- Nothing had said so. analyze_music read the right key and a tuning of -2 cents, because the fundamentals were right; `listen`, asked
+  for anything "harsh, metallic or out of tune", found nothing in it, before the verdict and again after it.
+- Correcting the octave the day before had also filed the sound 25 cents flat (515.3 Hz): the hammer pulls the first peak of the
+  autocorrelation. Concert notes written after that would have been sharp by as much. The jam was written before it and was in tune.
+
+What changed: the period is read from the longer lag divided by the periods in it (523.1 Hz); a sound with a partial between its
+harmonics less than 20 dB under its strongest gets the label "clangy" and a sentence in its character (26 of 727: congas, bongos, a
+cowbell, and some melodic sounds); the beats guide says never to build chords from one, and that a style is not an idea.
+
+The second jam, written by hand on this machine and not by a fresh agent: 74 BPM, one chord a bar, E flat held on top of every chord while
+the bass sinks a half step a bar (Abm9, Eb7/G, Abm9/Gb, Db9/F, Emaj9, Eb7sus4 to Eb7, Abm9, Abm), a chord that skips like a record and a
+record that brakes to a stop, cut from the jam's own recording, and a breakdown with the chords an octave down. The chords are nine rendered
+stereo samples of a piano with harmonic partials only (slots 668-676, one pad each), with tape wobble of 6 cents. Off the written
+notes in the recording: 30 to 35 dB under the whole in the attack, 34 to 36 in the sustain. The first version held B flat and E flat through every
+chord and read as D# minor; more A flat in three chords and two bars of home at the end made it G# minor, by a small margin, since the held E flat stays strong.
+
+Met on the way, not fixed: replacing a stereo sample that pads of the active project use makes the device store those pads' trim length doubled
+(225,000 for 112,500 frames). It corrects that in the next write, so the write reads back differently, and the bridge reports a slot in an
+unknown state. Writing the pads again cured it.
